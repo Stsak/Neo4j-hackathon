@@ -180,6 +180,8 @@ def chat(messages):
 
 def run_agent(patient_id, alert_id=None):
     """Returns {summary, outreach, steps, care_gaps}. Writes care gaps into the graph before finishing."""
+    # Drop prior writebacks so the UI shows map gaps alone until this run finishes.
+    cypher(CLEAR_GAPS, {"patient": patient_id})
     context = cypher(CONTEXT, {"id": patient_id})[0]
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": "Discharge notification received. Patient map:\n" + json.dumps(context)}]

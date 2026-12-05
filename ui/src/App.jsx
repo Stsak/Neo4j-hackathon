@@ -151,11 +151,7 @@ function CareTeamGraph({ patient, team }) {
 // Simulates a notification for this patient and shows what the LLM agent did with it.
 function AlertBox({ patient, onError, onTriaged }) {
   const [alert, setAlert] = useState(null)
-  const load = () => cypher(LATEST_ALERT, { id: patient.id }).then((r) => {
-    const next = r[0] ?? null
-    setAlert(next)
-    if (next?.status === 'TRIAGED') onTriaged?.()
-  }).catch(onError)
+  const load = () => cypher(LATEST_ALERT, { id: patient.id }).then((r) => setAlert(r[0] ?? null)).catch(onError)
   const working = alert?.status === 'OPEN' || alert?.status === 'RUNNING'
 
   useEffect(() => { load() }, [])
@@ -167,13 +163,27 @@ function AlertBox({ patient, onError, onTriaged }) {
     return () => clearInterval(timer)
   }, [working])
 
+  // Refresh map gaps when the run starts (old writebacks cleared) and when it finishes (new ones written).
+  useEffect(() => {
+    if (alert?.status === 'RUNNING' || alert?.status === 'TRIAGED') onTriaged?.()
+    if (alert?.status === 'TRIAGED') {
+      document.querySelector('.agent')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    }
+  }, [alert?.status])
+
   return (
     <div className="agent">
       <button onClick={() => simulateNotification(patient.id).then(load).catch(onError)} disabled={working}>
         Simulate notification
       </button>
-      {alert?.status === 'OPEN' && <p className="status">Notification received. Waiting for the agent (<code>python3 workflow.py run</code>).</p>}
-      {alert?.status === 'RUNNING' && <p className="status">The agent is reading the graph and deciding what to fetch…</p>}
+      {alert?.status === 'OPEN' && (
+        <p className="status wait">
+          Notification received — waiting for the worker. In another terminal run: <code>python3 workflow.py run</code>
+        </p>
+      )}
+      {alert?.status === 'RUNNING' && (
+        <p className="status wait">Agent running: reading the graph map, fetching what it needs, writing care gaps back…</p>
+      )}
       {alert?.status === 'FAILED' && <p className="status fail">Agent failed: {alert.error}</p>}
       {alert?.status === 'TRIAGED' && (
         <>
@@ -264,10 +274,11 @@ function App() {
       .catch((e) => setError(e.message))
   }, [])
 
-  // "Try me": a simulated discharge notification for a random high-risk patient, then open that patient.
+  // "Try me": always Grace Tanaka (pt07) when she is HIGH — the recorded demo path (diabetes care gap).
   const tryMe = async () => {
     const high = rows.filter((r) => r.risk === 'HIGH')
-    const patient = high[Math.floor(Math.random() * high.length)]
+    const patient = high.find((r) => r.id === 'pt07') || high[0]
+    if (!patient) return
     try {
       await simulateNotification(patient.id)
       setSelected({ ...patient, nonce: Date.now() }) // a new nonce remounts the detail so it loads the new alert
@@ -281,10 +292,10 @@ function App() {
       <header className="topbar">
         <div>
           <h1>My care panel</h1>
-          <p className="subtitle">Discharge follow-up across your patients</p>
+          <p className="subtitle">Care gaps as missing edges · agent on Relate by Neo4j</p>
         </div>
-        <button className="primary" onClick={tryMe} disabled={!rows.length}>
-          Try me: simulate a discharge notification
+        <button className="primary" onClick={tryMe} disabled={!rows.some((r) => r.risk === 'HIGH')}>
+          Try me: Grace Tanaka discharge notification
         </button>
       </header>
       {error && <p className="error">Relate error: {error}</p>}

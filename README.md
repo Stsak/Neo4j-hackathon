@@ -44,7 +44,7 @@ python3 ingest.py && python3 workflow.py run    # terminal 2 (re-ingest before a
 cd ui && npm install && npm run dev             # terminal 3 → open the printed URL
 ```
 
-Then either press **Try me**, or open **Grace Tanaka (pt07)** and **Simulate notification**.
+Then press **Try me: Grace Tanaka discharge notification** (always pt07 while she is HIGH), or open her row and **Simulate notification**.
 
 **Expected on pt07:** map shows a Type 2 diabetes care gap (no endocrinologist). The agent traverses diabetes and CKD, pulls pharmacy fills, looks up metformin (and usually losartan), writes `HAS_CARE_GAP` for diabetes, and drafts outreach about the rising A1C and overdue fill. Depression never appears.
 

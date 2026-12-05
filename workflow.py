@@ -16,6 +16,12 @@ from time import sleep
 from agent import run_agent
 from relate_http import cypher
 
+# So the demo terminal shows each alert as it finishes (Python 3.7+).
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 MANAGER = "cm1"
 
 # Only patients on the manager's panel can be alerted; no match means no alert.
@@ -52,16 +58,19 @@ def fire(patient, reason):
 
 def handle_open_alerts():
     for alert in cypher(OPEN_ALERTS):
+        print(f"{alert['patient']}: RUNNING…", flush=True)
         cypher(RUNNING, {"id": alert["id"]})
         try:
             result = run_agent(alert["patient"], alert_id=alert["id"])
         except Exception as e:  # the worker must survive a failed run and show why on the alert
             cypher(FAILED, {"id": alert["id"], "error": str(e)[:500], "now": now()})
-            print(f"{alert['patient']}: FAILED: {e}")
+            print(f"{alert['patient']}: FAILED: {e}", flush=True)
             continue
         cypher(TRIAGED, {"id": alert["id"], "now": now(), **result})
         gaps = result.get("care_gaps") or []
-        print(f"{alert['patient']}: steps {result['steps']}; care_gaps {gaps}\n{result['summary']}\n")
+        print(f"{alert['patient']}: TRIAGED steps={result['steps']} care_gaps={gaps}", flush=True)
+        print(result["summary"], flush=True)
+        print(flush=True)
 
 
 if __name__ == "__main__":
