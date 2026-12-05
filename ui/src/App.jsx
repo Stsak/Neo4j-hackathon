@@ -24,7 +24,9 @@ const CONTEXT = `
   OPTIONAL MATCH (p)-[:HAD_DISCHARGE]->(d:DischargeEvent)
   WITH p, team, collect(d {.id, .hospital, .discharged_at, .followup_date}) AS discharges
   OPTIONAL MATCH (p)-[:HAS_CONDITION]->(c:Condition) WHERE NOT coalesce(c.sensitive, false)
-  RETURN team, discharges, collect(c {.code, .name}) AS conditions`
+  WITH p, team, discharges, collect(c {.code, .name}) AS conditions
+  OPTIONAL MATCH (p)-[:HAS_CARE_GAP]->(g:Condition)
+  RETURN team, discharges, conditions, collect(g {.code, .name}) AS care_gaps`
 
 // The simulated notification: an OPEN alert that workflow.py hands to the LLM agent. Keep in sync with FIRE there.
 const FIRE = `
@@ -142,9 +144,13 @@ function CareTeamGraph({ patient, team }) {
 }
 
 // Simulates a notification for this patient and shows what the LLM agent did with it.
-function AlertBox({ patient, onError }) {
+function AlertBox({ patient, onError, onTriaged }) {
   const [alert, setAlert] = useState(null)
-  const load = () => cypher(LATEST_ALERT, { id: patient.id }).then((r) => setAlert(r[0] ?? null)).catch(onError)
+  const load = () => cypher(LATEST_ALERT, { id: patient.id }).then((r) => {
+    const next = r[0] ?? null
+    setAlert(next)
+    if (next?.status === 'TRIAGED') onTriaged?.()
+  }).catch(onError)
   const working = alert?.status === 'OPEN' || alert?.status === 'RUNNING'
 
   useEffect(() => { load() }, [])
@@ -180,13 +186,13 @@ function AlertBox({ patient, onError }) {
 
 // Remounted per patient (see key in App), so its state resets on selection.
 function Detail({ patient, rows, onError }) {
-  const [context, setContext] = useState({ team: [], discharges: [], conditions: [] })
+  const [context, setContext] = useState({ team: [], discharges: [], conditions: [], care_gaps: [] })
   const [target, setTarget] = useState('')
   const [path, setPath] = useState(null)
 
-  useEffect(() => {
-    cypher(CONTEXT, { id: patient.id }).then((r) => setContext(r[0])).catch(onError)
-  }, [])
+  const loadContext = () => cypher(CONTEXT, { id: patient.id }).then((r) => setContext(r[0])).catch(onError)
+
+  useEffect(() => { loadContext() }, [])
 
   useEffect(() => {
     if (!target) return setPath(null)
@@ -199,6 +205,13 @@ function Detail({ patient, rows, onError }) {
     <section className="card">
       <h2>{patient.name}: care team</h2>
       <p className="conditions">Conditions: {context.conditions.map((c) => c.name).join(', ') || 'none recorded'}</p>
+      {context.care_gaps?.length > 0 && (
+        <p className="gaps">
+          Care gaps written by the agent:{' '}
+          {context.care_gaps.map((g) => g.name).join(', ')}
+          {' '}(missing treating specialist on the care team)
+        </p>
+      )}
       <CareTeamGraph patient={patient} team={context.team} />
       <h3>Discharge events</h3>
       {context.discharges.length === 0 && <p>None.</p>}
@@ -212,7 +225,7 @@ function Detail({ patient, rows, onError }) {
             </li>
           ))}
       </ul>
-      <AlertBox patient={patient} onError={onError} />
+      <AlertBox patient={patient} onError={onError} onTriaged={loadContext} />
       <label>
         Connect to{' '}
         <select value={target} onChange={(e) => setTarget(e.target.value)}>

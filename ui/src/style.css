@@ -134,7 +134,15 @@ tbody tr.skeleton:hover { background: none; }
 .member:hover .node { fill: var(--text); }
 .member:hover .edge { stroke: var(--muted); }
 
-.conditions { margin: -8px 0 24px; color: var(--muted); }
+.conditions { margin: -8px 0 12px; color: var(--muted); }
+.gaps {
+  margin: 0 0 24px;
+  padding: 10px 12px;
+  color: var(--high);
+  background: color-mix(in srgb, var(--high) 8%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--high) 28%, var(--surface));
+  border-radius: 8px;
+}
 .empty { margin: 0; padding: 72px 0; text-align: center; color: var(--muted); border-style: dashed; background: transparent; }
 
 .log { margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }

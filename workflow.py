@@ -32,7 +32,8 @@ RUNNING = "MATCH (a:Alert {id: $id}) SET a.status = 'RUNNING'"
 
 TRIAGED = """
 MATCH (a:Alert {id: $id})
-SET a.status = 'TRIAGED', a.summary = $summary, a.outreach = $outreach, a.steps = $steps, a.handled_at = $now"""
+SET a.status = 'TRIAGED', a.summary = $summary, a.outreach = $outreach, a.steps = $steps,
+    a.care_gaps = $care_gaps, a.handled_at = $now"""
 
 FAILED = "MATCH (a:Alert {id: $id}) SET a.status = 'FAILED', a.error = $error, a.handled_at = $now"
 
@@ -53,13 +54,14 @@ def handle_open_alerts():
     for alert in cypher(OPEN_ALERTS):
         cypher(RUNNING, {"id": alert["id"]})
         try:
-            result = run_agent(alert["patient"])
+            result = run_agent(alert["patient"], alert_id=alert["id"])
         except Exception as e:  # the worker must survive a failed run and show why on the alert
             cypher(FAILED, {"id": alert["id"], "error": str(e)[:500], "now": now()})
             print(f"{alert['patient']}: FAILED: {e}")
             continue
         cypher(TRIAGED, {"id": alert["id"], "now": now(), **result})
-        print(f"{alert['patient']}: steps {result['steps']}\n{result['summary']}\n")
+        gaps = result.get("care_gaps") or []
+        print(f"{alert['patient']}: steps {result['steps']}; care_gaps {gaps}\n{result['summary']}\n")
 
 
 if __name__ == "__main__":

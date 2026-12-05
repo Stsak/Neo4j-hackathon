@@ -8,6 +8,7 @@ A care manager owns a panel of 20 patients. The home screen shows the whole pane
 2. It decides which conditions to follow. Each condition has its own path in the graph: the measure it is monitored by (A1C for diabetes, ejection fraction for heart failure, eGFR for kidney disease), the patient's history on that measure, and the providers who treat it. A condition with no treating provider on the care team is a **care gap**, a missing edge.
 3. It decides whether to fetch external data: claims and pharmacy fills (a synthetic feed in `data/external.json`, standing in for payer and pharmacy APIs) and a live openFDA drug recall lookup.
 4. It writes a summary tailored to the patient's condition types and an outreach draft. The UI shows the tools the agent chose to call, in order.
+5. **Writeback.** When a traversed condition has no treating provider on the care team, the agent writes `(Patient)-[:HAS_CARE_GAP]->(Condition)` (and `(Alert)-[:FLAGGED_GAP]->(Condition)`). The UI shows those gaps; they are visible in Neo4j Browser too.
 
 The model chooses what to fetch; there is no fixed sequence in the code.
 
@@ -25,7 +26,7 @@ The agent calls the xAI Grok API (OpenAI-compatible chat completions with tool c
 
 ```bash
 # .env  (gitignored — put the real key in this file, not in chat or git)
-LLM_MODEL=grok-4
+LLM_MODEL=grok-4.7
 LLM_BASE_URL=https://api.x.ai/v1
 LLM_API_KEY=your-xai-api-key-here
 ```
@@ -54,13 +55,26 @@ cd ui && npm install && npm run dev             # another terminal: open the pri
 - **UI:** press **Try me: simulate a discharge notification**. It picks a random high-risk patient, opens them, and the agent's steps, tailored summary and outreach draft appear when the worker finishes. **Simulate notification** does the same for the patient you have open.
 - **Command line:** `python3 workflow.py fire pt07` (a patient with a diabetes care gap and a lapsed metformin fill), then `python3 workflow.py run --once`. Only patients `pt01` to `pt20` can be alerted.
 
+## Eval / benchmark
+
+Cases live in `evals/agent_cases.json`. The runner is `evals/run.py` (stdlib only):
+
+```bash
+python3 evals/run.py --graph    # no LLM: expected care gaps vs the graph
+python3 evals/run.py --smoke    # one live Grok run (pt07)
+python3 evals/run.py --live     # all cases live (API cost)
+```
+
+`--graph` is the cheap structural benchmark. `--live` / `--smoke` also check tool steps, must-not phrases, and that care gaps were written back. Results go to `evals/last_run.jsonl` (gitignored).
+
 ## Layout
 
 - `data/`: synthetic CSVs for the panel, providers, care links, discharges, conditions (with the measure each is monitored by and the provider who treats it), patient conditions and measurement history, plus `external.json`, the synthetic claims and pharmacy feed.
 - `relate_http.py`: the one helper that sends Cypher to Relate's HTTP Query API.
 - `ingest.py`: loads `data/` with `UNWIND` and `MERGE`.
-- `agent.py`: the LLM agent: its tools, the graph queries behind them, and the tool-calling loop.
+- `agent.py`: the LLM agent: its tools, the graph queries behind them, the tool-calling loop, and care-gap writeback.
 - `workflow.py`: fires alerts and runs the worker that hands them to the agent and records the result.
+- `evals/`: hand-authored cases plus `run.py` for graph and live scoring.
 - `ui/`: Vite + React. `vite.config.js` proxies `/relate` to the server and adds the credential, so no secret reaches the browser. `src/App.jsx` holds the Cypher queries and the whole UI.
 
 ## Limits

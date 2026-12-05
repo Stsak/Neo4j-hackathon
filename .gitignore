@@ -4,3 +4,4 @@ __pycache__/
 *.rl
 *.rl.auth-token
 .env
+evals/last_run.jsonl
