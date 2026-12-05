@@ -1,0 +1,36 @@
+{
+  "pt01": {
+    "claims": [{"type": "Outpatient", "description": "Cardiology follow-up", "days_ago": 35}],
+    "pharmacy_fills": [
+      {"drug": "furosemide", "days_ago": 8, "days_supply": 30},
+      {"drug": "metformin", "days_ago": 10, "days_supply": 30}
+    ]
+  },
+  "pt03": {
+    "claims": [{"type": "Inpatient", "description": "Heart failure admission, St. Mary Medical Center", "days_ago": 10}],
+    "pharmacy_fills": [
+      {"drug": "furosemide", "days_ago": 3, "days_supply": 30},
+      {"drug": "lisinopril", "days_ago": 48, "days_supply": 30}
+    ]
+  },
+  "pt07": {
+    "claims": [{"type": "Emergency", "description": "ED visit, hyperglycemia", "days_ago": 12}],
+    "pharmacy_fills": [
+      {"drug": "metformin", "days_ago": 75, "days_supply": 30},
+      {"drug": "losartan", "days_ago": 20, "days_supply": 30}
+    ]
+  },
+  "pt12": {
+    "claims": [{"type": "Emergency", "description": "ED visit, COPD exacerbation", "days_ago": 40}],
+    "pharmacy_fills": [
+      {"drug": "insulin glargine", "days_ago": 20, "days_supply": 30},
+      {"drug": "albuterol", "days_ago": 12, "days_supply": 30}
+    ]
+  },
+  "pt18": {
+    "claims": [{"type": "Outpatient", "description": "Nephrology visit", "days_ago": 90}],
+    "pharmacy_fills": [
+      {"drug": "furosemide", "days_ago": 60, "days_supply": 30}
+    ]
+  }
+}

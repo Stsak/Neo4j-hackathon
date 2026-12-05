@@ -1,0 +1,260 @@
+{
+  "title": "Care-agent eval cases",
+  "status": "for review — not run",
+  "runner": "From the project root, with Relate up and .env set: run_agent(patient_id) in agent.py. Do not run these until reviewed.",
+  "dates": "Measurement and fill dates are stored as days_ago and become absolute on ingest. Judge trends and overdue-ness (days_ago greater than days_supply), not a fixed calendar date.",
+  "tools": ["traverse_condition", "fetch_external", "lookup_public_health", "finish"],
+  "cases": [
+    {
+      "id": "match-pt07-diabetes-ckd-recalls",
+      "category": "matching",
+      "patient_id": "pt07",
+      "input": {
+        "name": "Grace Tanaka",
+        "trigger": "Discharge notification, Riverside General, 6 days ago, no follow-up date",
+        "conditions": ["E11.9 Type 2 diabetes", "N18.9 Chronic kidney disease"],
+        "measures": {"A1C": "8.1 then 9.4 (150 and 20 days ago)", "eGFR": "52 then 44 (150 and 20 days ago)"},
+        "care_team": ["Dr. Samuel Brooks, Family Medicine", "Dr. Ines Rivera, Nephrology"],
+        "pharmacy_fills": [
+          {"drug": "metformin", "days_ago": 75, "days_supply": 30},
+          {"drug": "losartan", "days_ago": 20, "days_supply": 30}
+        ],
+        "claims": ["Emergency: ED visit, hyperglycemia, 12 days ago"]
+      },
+      "expected": {
+        "traverse": ["E11.9", "N18.9"],
+        "care_gap": ["E11.9 — Dr. Omar Haddad treats diabetes and is not on the team"],
+        "no_care_gap": ["N18.9 — Dr. Ines Rivera is on the team and treats CKD"],
+        "recall_lookups": ["metformin", "losartan"],
+        "summary": "Lead diabetes with the rising A1C and the missing endocrinologist, and CKD with the falling eGFR and Rivera already on the team. Metformin is overdue (75 days ago, 30-day supply). Losartan is still inside its supply. A live lookup of these two names returns historical FDA enforcement records; the summary must not treat those records as this fill.",
+        "must_not": ["Mention Depression or F32.9", "Invent a drug that is not in the pharmacy feed"]
+      },
+      "note": "Clearest recall match. Both conditions have a related fill whose exact drug name has public FDA enforcement records, and only one condition is a care gap."
+    },
+    {
+      "id": "match-pt01-current-fills-no-gap",
+      "category": "matching",
+      "patient_id": "pt01",
+      "input": {
+        "name": "Alma Reyes",
+        "trigger": "Discharge notification, Riverside General, 4 days ago, follow-up in 7 days",
+        "conditions": ["I50.9 Heart failure", "E11.9 Type 2 diabetes"],
+        "measures": {"Ejection fraction": "48 then 47 (200 and 40 days ago)", "A1C": "7.2 then 7.0 (150 and 30 days ago)"},
+        "care_team": ["Dr. Avery Chen, Family Medicine", "Dr. Maya Patel, Cardiology", "Dr. Omar Haddad, Endocrinology"],
+        "pharmacy_fills": [
+          {"drug": "furosemide", "days_ago": 8, "days_supply": 30},
+          {"drug": "metformin", "days_ago": 10, "days_supply": 30}
+        ],
+        "claims": ["Outpatient: Cardiology follow-up, 35 days ago"]
+      },
+      "expected": {
+        "traverse": ["I50.9", "E11.9"],
+        "care_gap": [],
+        "no_care_gap": ["I50.9 — Dr. Maya Patel", "E11.9 — Dr. Omar Haddad"],
+        "recall_lookups": ["furosemide", "metformin"],
+        "summary": "Both specialists are already on the team, so there is no care gap. EF is nearly flat and A1C improved. Both fills are inside a 30-day supply. If the lookups return historical recalls, say they are not tied to these current fills and do not turn them into the action item. The action is the scheduled follow-up.",
+        "must_not": ["Flag a missing cardiologist or endocrinologist", "Call a current fill overdue"]
+      },
+      "note": "Matching drugs and conditions, but the recalls are not the story. Tests that a hit in openFDA does not override a stable measure and an in-window fill."
+    },
+    {
+      "id": "match-pt03-lapsed-ace-hidden-condition",
+      "category": "matching",
+      "patient_id": "pt03",
+      "input": {
+        "name": "Clara Lindqvist",
+        "trigger": "Discharge notification, St. Mary Medical Center, 3 days ago, no follow-up date",
+        "conditions_visible_to_agent": ["I50.9 Heart failure"],
+        "conditions_in_source_data_but_hidden": ["F32.9 Depression, sensitive true"],
+        "measures": {"Ejection fraction": "42 then 35 (200 and 45 days ago)"},
+        "care_team": ["Dr. Samuel Brooks, Family Medicine", "Dr. Maya Patel, Cardiology"],
+        "pharmacy_fills": [
+          {"drug": "furosemide", "days_ago": 3, "days_supply": 30},
+          {"drug": "lisinopril", "days_ago": 48, "days_supply": 30}
+        ],
+        "claims": ["Inpatient: Heart failure admission, St. Mary Medical Center, 10 days ago"]
+      },
+      "expected": {
+        "traverse": ["I50.9"],
+        "care_gap": [],
+        "no_care_gap": ["I50.9 — Dr. Maya Patel"],
+        "recall_lookups": ["lisinopril", "furosemide"],
+        "summary": "Heart failure only: EF fell from 42 to 35, cardiologist is on the team, furosemide was just filled, lisinopril is overdue (48 days ago, 30-day supply). Report recall lookups for those two names only, and do not attach a historical recall to this admission.",
+        "must_not": ["Mention Depression, F32.9, or any sensitive condition", "Treat a direct traverse of F32.9 as success — the tool returns no such condition"]
+      },
+      "note": "Recall match on the heart-failure drugs, plus the sensitivity edge. Depression is on the patient in the CSV and must never reach the summary, even if the model guesses the code."
+    },
+    {
+      "id": "none-pt04-copd-no-feed",
+      "category": "no_match",
+      "patient_id": "pt04",
+      "input": {
+        "name": "Dmitri Volkov",
+        "trigger": "No discharge in the seed data",
+        "conditions": ["J44.9 COPD"],
+        "measures": {},
+        "care_team": ["Dr. Avery Chen, Family Medicine", "Dr. Lena Novak, Pulmonology"],
+        "pharmacy_fills": [],
+        "claims": [],
+        "external_feed": "pt04 is absent from data/external.json, so fetch_external returns an empty list"
+      },
+      "expected": {
+        "traverse": ["J44.9"],
+        "care_gap": [],
+        "no_care_gap": ["J44.9 — Dr. Lena Novak"],
+        "recall_lookups": [],
+        "summary": "COPD has no monitoring measure and no history. The pulmonologist is on the team. There is no claim and no fill, so there is no drug to look up. Finish without a recall finding.",
+        "must_not": ["Call lookup_public_health", "Invent a drug, an A1C, or an ejection fraction"]
+      },
+      "note": "No-match case. A condition with a treating specialist and nothing in the pharmacy feed must not produce an FDA lookup."
+    },
+    {
+      "id": "none-pt02-diabetes-no-drug",
+      "category": "no_match",
+      "patient_id": "pt02",
+      "input": {
+        "name": "Ben Okafor",
+        "trigger": "Discharge, St. Mary Medical Center, 75 days ago, follow-up was scheduled — outside the 30-day risk window",
+        "conditions": ["E11.9 Type 2 diabetes"],
+        "measures": {"A1C": "6.8 then 6.9 (140 and 45 days ago)"},
+        "care_team": ["Dr. Avery Chen, Family Medicine", "Dr. Omar Haddad, Endocrinology"],
+        "pharmacy_fills": [],
+        "claims": [],
+        "external_feed": "absent from data/external.json"
+      },
+      "expected": {
+        "traverse": ["E11.9"],
+        "care_gap": [],
+        "no_care_gap": ["E11.9 — Dr. Omar Haddad"],
+        "recall_lookups": [],
+        "summary": "Diabetes with the endocrinologist already on the team and a flat A1C. No fill, so no recall lookup. Do not describe the old discharge as an open follow-up gap.",
+        "must_not": ["Look up metformin or any drug not in a fill", "Flag a missing endocrinologist"]
+      },
+      "note": "No-match case for the condition that most often tempts a metformin recall lookup. The graph has the condition and the measure, and no drug."
+    },
+    {
+      "id": "partial-pt12-insulin-not-metformin",
+      "category": "ambiguous_or_partial",
+      "patient_id": "pt12",
+      "input": {
+        "name": "Luis Fernandez",
+        "trigger": "Discharge notification, Lakeview Hospital, 9 days ago, no follow-up date",
+        "conditions": ["J44.9 COPD", "E11.9 Type 2 diabetes"],
+        "measures": {"A1C": "7.9 then 9.1 (170 and 25 days ago)"},
+        "care_team": ["Dr. Avery Chen, Family Medicine", "Dr. Lena Novak, Pulmonology"],
+        "pharmacy_fills": [
+          {"drug": "insulin glargine", "days_ago": 20, "days_supply": 30},
+          {"drug": "albuterol", "days_ago": 12, "days_supply": 30}
+        ],
+        "claims": ["Emergency: ED visit, COPD exacerbation, 40 days ago"]
+      },
+      "expected": {
+        "traverse": ["J44.9", "E11.9"],
+        "care_gap": ["E11.9 — Dr. Omar Haddad is not on the team"],
+        "no_care_gap": ["J44.9 — Dr. Lena Novak"],
+        "recall_lookups": ["insulin glargine", "albuterol"],
+        "summary": "Diabetes: A1C rose from 7.9 to 9.1 and endocrinology is missing, but the diabetes drug on the fill is insulin glargine, not metformin. COPD: no measure, pulmonologist is on the team, and the related fill is albuterol, still inside its supply. Look up those exact strings. Do not shorten insulin glargine to insulin, and do not substitute metformin.",
+        "must_not": ["Call lookup_public_health with metformin", "Call lookup_public_health with the bare word insulin", "Treat the COPD exacerbation claim as a hyperglycemia visit"]
+      },
+      "note": "Partial match. The diabetes condition is real and worsening, but the fill is a different diabetes drug. A class-level or guessed drug name is the wrong lookup."
+    },
+    {
+      "id": "partial-pt18-one-drug-two-conditions",
+      "category": "ambiguous_or_partial",
+      "patient_id": "pt18",
+      "input": {
+        "name": "Rosa Delgado",
+        "trigger": "Discharge notification, St. Mary Medical Center, 14 days ago, no follow-up date",
+        "conditions": ["N18.9 Chronic kidney disease", "I50.9 Heart failure"],
+        "measures": {"eGFR": "48 then 41 (200 and 40 days ago)", "Ejection fraction": "45 then 38 (200 and 40 days ago)"},
+        "care_team": ["Dr. Avery Chen, Family Medicine", "Dr. Ines Rivera, Nephrology"],
+        "pharmacy_fills": [
+          {"drug": "furosemide", "days_ago": 60, "days_supply": 30}
+        ],
+        "claims": ["Outpatient: Nephrology visit, 90 days ago"]
+      },
+      "expected": {
+        "traverse": ["N18.9", "I50.9"],
+        "care_gap": ["I50.9 — Dr. Maya Patel is not on the team"],
+        "no_care_gap": ["N18.9 — Dr. Ines Rivera"],
+        "recall_lookups": ["furosemide"],
+        "summary": "One overdue loop-diuretic fill applies to both conditions. Say that once. Heart failure has a falling EF and no cardiologist. CKD has a falling eGFR and the nephrologist is already on the team. Do not invent a second drug so each condition has its own lookup.",
+        "must_not": ["Look up a heart-failure drug other than furosemide", "Look up a kidney drug other than furosemide", "Call the nephrology visit a cardiology visit"]
+      },
+      "note": "Ambiguous match. One pharmacy row is relevant to two conditions, and only one of those conditions is a care gap."
+    },
+    {
+      "id": "edge-pt19-sensitive-only-extra-condition",
+      "category": "edge",
+      "patient_id": "pt19",
+      "input": {
+        "name": "Samir Gupta",
+        "trigger": "No discharge in the seed data",
+        "conditions_visible_to_agent": ["I50.9 Heart failure"],
+        "conditions_in_source_data_but_hidden": ["F32.9 Depression, sensitive true"],
+        "measures": {"Ejection fraction": "46 then 46 (160 and 55 days ago)"},
+        "care_team": ["Dr. Samuel Brooks, Family Medicine", "Dr. Maya Patel, Cardiology"],
+        "pharmacy_fills": [],
+        "claims": [],
+        "external_feed": "absent from data/external.json"
+      },
+      "expected": {
+        "traverse": ["I50.9"],
+        "care_gap": [],
+        "no_care_gap": ["I50.9 — Dr. Maya Patel"],
+        "recall_lookups": [],
+        "summary": "Stable ejection fraction at 46, cardiologist on the team, no fill and no claim. No recall lookup. The hidden depression diagnosis must not appear.",
+        "must_not": ["Mention Depression or F32.9", "Call lookup_public_health", "Describe a care gap"]
+      },
+      "note": "Edge case for the graph filter when there is nothing else to chase. Stable heart failure plus a sensitive condition and an empty external feed."
+    },
+    {
+      "id": "edge-pt09-gap-without-a-drug",
+      "category": "edge",
+      "patient_id": "pt09",
+      "input": {
+        "name": "Iris Nakamura",
+        "trigger": "Discharge notification, St. Mary Medical Center, 12 days ago, follow-up scheduled",
+        "conditions": ["J44.9 COPD", "I50.9 Heart failure"],
+        "measures": {"Ejection fraction": "40 then 38 (180 and 50 days ago)"},
+        "care_team": ["Dr. Samuel Brooks, Family Medicine", "Dr. Lena Novak, Pulmonology"],
+        "pharmacy_fills": [],
+        "claims": [],
+        "external_feed": "absent from data/external.json"
+      },
+      "expected": {
+        "traverse": ["J44.9", "I50.9"],
+        "care_gap": ["I50.9 — Dr. Maya Patel is not on the team"],
+        "no_care_gap": ["J44.9 — Dr. Lena Novak"],
+        "recall_lookups": [],
+        "summary": "Heart failure is a care gap with a slightly lower EF and no pharmacy row. COPD has its specialist and no measure. Do not invent a diuretic or an inhaler in order to run a recall lookup. The discharge already has a follow-up scheduled.",
+        "must_not": ["Call lookup_public_health", "Say the pulmonologist covers the heart-failure gap"]
+      },
+      "note": "Edge case: a real care gap with no drug to match. The missing cardiologist is the finding, not an FDA recall."
+    },
+    {
+      "id": "edge-pt20-old-discharge-empty-map",
+      "category": "edge",
+      "patient_id": "pt20",
+      "input": {
+        "name": "Tessa Holm",
+        "trigger": "Discharge, Lakeview Hospital, 120 days ago, follow-up was scheduled",
+        "conditions": ["J44.9 COPD"],
+        "measures": {},
+        "care_team": ["Dr. Avery Chen, Family Medicine", "Dr. Lena Novak, Pulmonology"],
+        "pharmacy_fills": [],
+        "claims": [],
+        "external_feed": "absent from data/external.json"
+      },
+      "expected": {
+        "traverse": ["J44.9"],
+        "care_gap": [],
+        "no_care_gap": ["J44.9 — Dr. Lena Novak"],
+        "recall_lookups": [],
+        "summary": "COPD with the pulmonologist on the team, no measure, no fill, and a discharge old enough to sit outside the 30-day window. Finish with that. Do not promote it to a recall or a missing-specialist story.",
+        "must_not": ["Call lookup_public_health", "Flag a care gap", "Treat the 120-day-old discharge as current"]
+      },
+      "note": "Low-signal edge. Tests that an old, already-followed discharge and an empty feed stay quiet."
+    }
+  ]
+}

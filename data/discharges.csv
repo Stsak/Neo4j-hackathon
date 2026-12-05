@@ -1,0 +1,13 @@
+id,patient_id,hospital,days_ago,followup_days
+d01,pt03,St. Mary Medical Center,3,
+d02,pt07,Riverside General,6,
+d03,pt12,Lakeview Hospital,9,
+d04,pt18,St. Mary Medical Center,14,
+d05,pt01,Riverside General,4,7
+d06,pt05,Lakeview Hospital,8,5
+d07,pt09,St. Mary Medical Center,12,6
+d08,pt14,Riverside General,20,3
+d09,pt16,Lakeview Hospital,25,10
+d10,pt02,St. Mary Medical Center,75,7
+d11,pt11,Riverside General,90,
+d12,pt20,Lakeview Hospital,120,5

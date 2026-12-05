@@ -1,0 +1,6 @@
+code,name,followup_days,sensitive,measure,unit,treated_by
+I50.9,Heart failure,7,,Ejection fraction,%,pr2
+E11.9,Type 2 diabetes,14,,A1C,%,pr3
+J44.9,COPD,14,,,,pr4
+N18.9,Chronic kidney disease,14,,eGFR,mL/min,pr6
+F32.9,Depression,14,true,,,

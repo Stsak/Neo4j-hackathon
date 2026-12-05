@@ -1,0 +1,41 @@
+id,patient_id,measure,value,days_ago
+r01,pt01,Ejection fraction,48,200
+r02,pt01,Ejection fraction,47,40
+r03,pt03,Ejection fraction,42,200
+r04,pt03,Ejection fraction,35,45
+r05,pt06,Ejection fraction,50,190
+r06,pt06,Ejection fraction,49,35
+r07,pt09,Ejection fraction,40,180
+r08,pt09,Ejection fraction,38,50
+r09,pt11,Ejection fraction,55,210
+r10,pt11,Ejection fraction,54,60
+r11,pt14,Ejection fraction,52,170
+r12,pt14,Ejection fraction,51,30
+r13,pt18,Ejection fraction,45,200
+r14,pt18,Ejection fraction,38,40
+r15,pt19,Ejection fraction,46,160
+r16,pt19,Ejection fraction,46,55
+r17,pt01,A1C,7.2,150
+r18,pt01,A1C,7.0,30
+r19,pt02,A1C,6.8,140
+r20,pt02,A1C,6.9,45
+r21,pt05,A1C,7.5,160
+r22,pt05,A1C,7.3,50
+r23,pt07,A1C,8.1,150
+r24,pt07,A1C,9.4,20
+r25,pt08,A1C,6.5,130
+r26,pt08,A1C,6.6,35
+r27,pt12,A1C,7.9,170
+r28,pt12,A1C,9.1,25
+r29,pt13,A1C,7.1,120
+r30,pt13,A1C,7.0,40
+r31,pt16,A1C,7.6,140
+r32,pt16,A1C,7.4,55
+r33,pt07,eGFR,52,150
+r34,pt07,eGFR,44,20
+r35,pt10,eGFR,61,160
+r36,pt10,eGFR,60,45
+r37,pt15,eGFR,58,130
+r38,pt15,eGFR,57,40
+r39,pt18,eGFR,48,200
+r40,pt18,eGFR,41,40
