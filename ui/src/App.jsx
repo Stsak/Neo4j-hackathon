@@ -25,8 +25,13 @@ const CONTEXT = `
   WITH p, team, collect(d {.id, .hospital, .discharged_at, .followup_date}) AS discharges
   OPTIONAL MATCH (p)-[:HAS_CONDITION]->(c:Condition) WHERE NOT coalesce(c.sensitive, false)
   WITH p, team, discharges, collect(c {.code, .name}) AS conditions
+  OPTIONAL MATCH (p)-[:HAS_CONDITION]->(gap:Condition) WHERE NOT coalesce(gap.sensitive, false)
+  OPTIONAL MATCH (p)-[:CARED_BY]->(pr:Provider)-[:TREATS]->(gap)
+  WITH p, team, discharges, conditions, gap, count(pr) AS treating
+  WITH p, team, discharges, conditions,
+       [x IN collect(CASE WHEN gap IS NOT NULL AND treating = 0 THEN gap {.code, .name} END) WHERE x IS NOT NULL] AS map_gaps
   OPTIONAL MATCH (p)-[:HAS_CARE_GAP]->(g:Condition)
-  RETURN team, discharges, conditions, collect(g {.code, .name}) AS care_gaps`
+  RETURN team, discharges, conditions, map_gaps, collect(g {.code, .name}) AS care_gaps`
 
 // The simulated notification: an OPEN alert that workflow.py hands to the LLM agent. Keep in sync with FIRE there.
 const FIRE = `
@@ -186,7 +191,7 @@ function AlertBox({ patient, onError, onTriaged }) {
 
 // Remounted per patient (see key in App), so its state resets on selection.
 function Detail({ patient, rows, onError }) {
-  const [context, setContext] = useState({ team: [], discharges: [], conditions: [], care_gaps: [] })
+  const [context, setContext] = useState({ team: [], discharges: [], conditions: [], map_gaps: [], care_gaps: [] })
   const [target, setTarget] = useState('')
   const [path, setPath] = useState(null)
 
@@ -201,16 +206,23 @@ function Detail({ patient, rows, onError }) {
       .catch(onError)
   }, [target])
 
+  const mapGaps = context.map_gaps || []
+  const writtenNames = (context.care_gaps || []).map((g) => g.name)
+
   return (
     <section className="card">
       <h2>{patient.name}: care team</h2>
       <p className="conditions">Conditions: {context.conditions.map((c) => c.name).join(', ') || 'none recorded'}</p>
-      {context.care_gaps?.length > 0 && (
+      {mapGaps.length > 0 && (
         <p className="gaps">
-          Care gaps written by the agent:{' '}
-          {context.care_gaps.map((g) => g.name).join(', ')}
-          {' '}(missing treating specialist on the care team)
+          Care gaps on the map:{' '}
+          {mapGaps.map((g) => g.name).join(', ')}
+          {' '}(no treating specialist on the care team)
+          {writtenNames.length > 0 && <> · agent wrote back: {writtenNames.join(', ')}</>}
         </p>
+      )}
+      {mapGaps.length === 0 && writtenNames.length > 0 && (
+        <p className="gaps">Care gaps written by the agent: {writtenNames.join(', ')}</p>
       )}
       <CareTeamGraph patient={patient} team={context.team} />
       <h3>Discharge events</h3>

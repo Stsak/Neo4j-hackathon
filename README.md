@@ -8,7 +8,7 @@ A care manager owns a panel of 20 patients. The home screen shows the whole pane
 2. It decides which conditions to follow. Each condition has its own path in the graph: the measure it is monitored by (A1C for diabetes, ejection fraction for heart failure, eGFR for kidney disease), the patient's history on that measure, and the providers who treat it. A condition with no treating provider on the care team is a **care gap**, a missing edge.
 3. It decides whether to fetch external data: claims and pharmacy fills (a synthetic feed in `data/external.json`, standing in for payer and pharmacy APIs) and a live openFDA drug recall lookup.
 4. It writes a summary tailored to the patient's condition types and an outreach draft. The UI shows the tools the agent chose to call, in order.
-5. **Writeback.** When a traversed condition has no treating provider on the care team, the agent writes `(Patient)-[:HAS_CARE_GAP]->(Condition)` (and `(Alert)-[:FLAGGED_GAP]->(Condition)`). The UI shows those gaps; they are visible in Neo4j Browser too.
+5. **Writeback.** When a traversed condition has no treating provider on the care team, the agent writes `(Patient)-[:HAS_CARE_GAP]->(Condition)` (and `(Alert)-[:FLAGGED_GAP]->(Condition)`). The patient view also shows **care gaps on the map** as soon as you open them (missing `TREATS` edge on the care team), and marks them when the agent writes them back.
 
 The model chooses what to fetch; there is no fixed sequence in the code.
 
