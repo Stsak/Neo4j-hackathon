@@ -33,27 +33,28 @@ LLM_API_KEY=your-xai-api-key-here
 
 Without `LLM_MODEL` the alert is marked FAILED and the UI shows why. A placeholder key reaches the Grok host and is rejected until you replace it.
 
-## Run it
+## Demo (happy path)
 
-Needs the `relate` CLI, Python 3.9+, and Node 18+. There are no Python dependencies.
+Needs the `relate` CLI, Python 3.9+, Node 18+, and a filled-in `.env`. No Python packages.
 
 ```bash
-export RELATE_AUTH=relate:demo        # one credential for the server, scripts and the Vite proxy
-# Grok settings come from .env (LLM_MODEL, LLM_BASE_URL, LLM_API_KEY)
-
-relate serve --http 7474 --database ./care.rl   # terminal 1: the single writer (keep it writable: alerts are written)
-python3 ingest.py                               # terminal 2: loads data/ (safe to re-run)
-python3 workflow.py run                         # terminal 2 or 3: the worker that hands alerts to the agent
-
-cd ui && npm install && npm run dev             # another terminal: open the printed URL
+export RELATE_AUTH=relate:demo
+relate serve --http 7474 --database ./care.rl   # terminal 1
+python3 ingest.py && python3 workflow.py run    # terminal 2 (re-ingest before any recording)
+cd ui && npm install && npm run dev             # terminal 3 → open the printed URL
 ```
 
-**Re-run `python3 ingest.py` right before a demo or recording.** Dates in `data/` are relative to the day you ingest, while the 30-day risk window moves with the calendar, so an old ingest slowly turns MEDIUM patients LOW.
+Then either press **Try me**, or open **Grace Tanaka (pt07)** and **Simulate notification**.
+
+**Expected on pt07:** map shows a Type 2 diabetes care gap (no endocrinologist). The agent traverses diabetes and CKD, pulls pharmacy fills, looks up metformin (and usually losartan), writes `HAS_CARE_GAP` for diabetes, and drafts outreach about the rising A1C and overdue fill. Depression never appears.
+
+**Re-run `python3 ingest.py` right before a recording.** Dates in `data/` are relative to ingest day; an old ingest slowly turns MEDIUM patients LOW.
 
 ## Try it
 
-- **UI:** press **Try me: simulate a discharge notification**. It picks a random high-risk patient, opens them, and the agent's steps, tailored summary and outreach draft appear when the worker finishes. **Simulate notification** does the same for the patient you have open.
-- **Command line:** `python3 workflow.py fire pt07` (a patient with a diabetes care gap and a lapsed metformin fill), then `python3 workflow.py run --once`. Only patients `pt01` to `pt20` can be alerted.
+- **UI:** **Try me** picks a random high-risk patient; **Simulate notification** does the same for the open patient. Watch steps, summary, outreach, and the care-gap banner.
+- **CLI:** `python3 workflow.py fire pt07 && python3 workflow.py run --once` (only `pt01`–`pt20`).
+- **Eval:** `python3 evals/run.py --graph` (cheap) or `--smoke` (one live Grok run).
 
 ## Eval / benchmark
 
