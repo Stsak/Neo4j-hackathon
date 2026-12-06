@@ -81,31 +81,44 @@ function Panel({ rows, loading, selected, onSelect }) {
           </div>
         ))}
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Patient</th>
-            <th>Risk</th>
-            <th>Last discharge (30 days)</th>
-          </tr>
-        </thead>
-        <tbody>
-          {loading && Array.from({ length: 6 }, (_, i) => (
-            <tr key={i} className="skeleton">
-              <td><span style={{ width: '70%' }} /></td>
-              <td><span style={{ width: 48 }} /></td>
-              <td><span style={{ width: '85%' }} /></td>
+      <div className="panel-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Patient</th>
+              <th>Risk</th>
+              <th>Last discharge</th>
             </tr>
-          ))}
-          {rows.map((r) => (
-            <tr key={r.id} onClick={() => onSelect(r)} className={r.id === selected?.id ? 'selected' : ''}>
-              <td>{r.name}</td>
-              <td><span className={`badge ${r.risk.toLowerCase()}`}>{r.risk}</span></td>
-              <td>{r.discharged_at ? `${r.discharged_at} · ${r.hospital}` : '—'}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {loading && Array.from({ length: 6 }, (_, i) => (
+              <tr key={i} className="skeleton">
+                <td><span style={{ width: '70%' }} /></td>
+                <td><span style={{ width: 48 }} /></td>
+                <td><span style={{ width: '85%' }} /></td>
+              </tr>
+            ))}
+            {rows.map((r) => (
+              <tr
+                key={r.id}
+                tabIndex={0}
+                role="button"
+                aria-pressed={r.id === selected?.id}
+                onClick={() => onSelect(r)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(r) } }}
+                className={[
+                  r.id === selected?.id ? 'selected' : '',
+                  r.risk === 'HIGH' ? 'risk-high' : '',
+                ].filter(Boolean).join(' ')}
+              >
+                <td>{r.name}</td>
+                <td><span className={`badge ${r.risk.toLowerCase()}`}>{r.risk}</span></td>
+                <td className="muted">{r.discharged_at ? `${r.discharged_at} · ${r.hospital}` : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </section>
   )
 }
@@ -173,9 +186,15 @@ function AlertBox({ patient, onError, onTriaged }) {
 
   return (
     <div className="agent">
-      <button onClick={() => simulateNotification(patient.id).then(load).catch(onError)} disabled={working}>
-        Simulate notification
-      </button>
+      <div className="agent-actions">
+        <button
+          className="primary"
+          onClick={() => simulateNotification(patient.id).then(load).catch(onError)}
+          disabled={working}
+        >
+          {working ? 'Agent working…' : 'Simulate discharge notification'}
+        </button>
+      </div>
       {alert?.status === 'OPEN' && (
         <p className="status wait">
           Notification received — waiting for the worker. In another terminal run: <code>python3 workflow.py run</code>
@@ -192,7 +211,7 @@ function AlertBox({ patient, onError, onTriaged }) {
           <h3>Summary</h3>
           <div className="prose">{alert.summary}</div>
           <h3>Outreach draft</h3>
-          <div className="prose">{alert.outreach}</div>
+          <div className="prose outreach">{alert.outreach}</div>
         </>
       )}
     </div>
@@ -201,11 +220,14 @@ function AlertBox({ patient, onError, onTriaged }) {
 
 // Remounted per patient (see key in App), so its state resets on selection.
 function Detail({ patient, rows, onError }) {
-  const [context, setContext] = useState({ team: [], discharges: [], conditions: [], map_gaps: [], care_gaps: [] })
+  const [context, setContext] = useState(null)
   const [target, setTarget] = useState('')
   const [path, setPath] = useState(null)
 
-  const loadContext = () => cypher(CONTEXT, { id: patient.id }).then((r) => setContext(r[0])).catch(onError)
+  const loadContext = () =>
+    cypher(CONTEXT, { id: patient.id })
+      .then((r) => setContext(r[0]))
+      .catch(onError)
 
   useEffect(() => { loadContext() }, [])
 
@@ -216,29 +238,46 @@ function Detail({ patient, rows, onError }) {
       .catch(onError)
   }, [target])
 
-  const mapGaps = context.map_gaps || []
-  const writtenNames = (context.care_gaps || []).map((g) => g.name)
+  const mapGaps = context?.map_gaps || []
+  const writtenNames = (context?.care_gaps || []).map((g) => g.name)
+  const team = context?.team || []
+  const discharges = context?.discharges || []
+  const conditions = context?.conditions || []
 
   return (
     <section className="card">
-      <h2>{patient.name}: care team</h2>
-      <p className="conditions">Conditions: {context.conditions.map((c) => c.name).join(', ') || 'none recorded'}</p>
+      <div className="detail-head">
+        <h2>{patient.name}</h2>
+        <span className={`badge ${patient.risk.toLowerCase()}`}>{patient.risk}</span>
+      </div>
+      <p className="conditions">
+        {context
+          ? `Conditions: ${conditions.map((c) => c.name).join(', ') || 'none recorded'}`
+          : 'Loading chart…'}
+      </p>
       {mapGaps.length > 0 && (
         <p className="gaps">
-          Care gaps on the map:{' '}
+          <strong>Care gap on the map:</strong>{' '}
           {mapGaps.map((g) => g.name).join(', ')}
-          {' '}(no treating specialist on the care team)
-          {writtenNames.length > 0 && <> · agent wrote back: {writtenNames.join(', ')}</>}
+          {' '}— no treating specialist on the care team
+          {writtenNames.length > 0 && <> · agent wrote <strong>{writtenNames.join(', ')}</strong> back to the graph</>}
         </p>
       )}
       {mapGaps.length === 0 && writtenNames.length > 0 && (
-        <p className="gaps">Care gaps written by the agent: {writtenNames.join(', ')}</p>
+        <p className="gaps"><strong>Agent writeback:</strong> {writtenNames.join(', ')}</p>
       )}
-      <CareTeamGraph patient={patient} team={context.team} />
+      <h3>Care team map</h3>
+      {context ? (
+        <CareTeamGraph patient={patient} team={team} />
+      ) : (
+        <div className="graph graph-loading" aria-hidden="true" />
+      )}
+      <AlertBox patient={patient} onError={onError} onTriaged={loadContext} />
       <h3>Discharge events</h3>
-      {context.discharges.length === 0 && <p>None.</p>}
+      {!context && <p className="conditions">Loading…</p>}
+      {context && discharges.length === 0 && <p className="conditions">None recorded.</p>}
       <ul className="log">
-        {[...context.discharges]
+        {[...discharges]
           .sort((a, b) => b.discharged_at.localeCompare(a.discharged_at))
           .map((d) => (
             <li key={d.id}>
@@ -247,17 +286,20 @@ function Detail({ patient, rows, onError }) {
             </li>
           ))}
       </ul>
-      <AlertBox patient={patient} onError={onError} onTriaged={loadContext} />
-      <label>
-        Connect to{' '}
-        <select value={target} onChange={(e) => setTarget(e.target.value)}>
+      <div className="path-row">
+        <label htmlFor="path-target">Shared-provider path</label>
+        <select id="path-target" value={target} onChange={(e) => setTarget(e.target.value)}>
           <option value="">choose a patient…</option>
           {rows.filter((r) => r.id !== patient.id).map((r) => (
             <option key={r.id} value={r.id}>{r.name} ({r.risk})</option>
           ))}
         </select>
-      </label>
-      {path && <p>{path.length ? path.join(' → ') : 'No connection through shared providers.'}</p>}
+      </div>
+      {path && (
+        <p className="path-result">
+          {path.length ? path.join(' → ') : 'No connection through shared providers.'}
+        </p>
+      )}
     </section>
   )
 }
@@ -291,11 +333,11 @@ function App() {
     <main className="page">
       <header className="topbar">
         <div>
-          <h1>My care panel</h1>
-          <p className="subtitle">Care gaps as missing edges · agent on Relate by Neo4j</p>
+          <h1>Care panel</h1>
+          <p className="subtitle">Missing edges are care gaps. The agent reads the map, then writes them back.</p>
         </div>
         <button className="primary" onClick={tryMe} disabled={!rows.some((r) => r.risk === 'HIGH')}>
-          Try me: Grace Tanaka discharge notification
+          Try me · Grace Tanaka
         </button>
       </header>
       {error && <p className="error">Relate error: {error}</p>}
@@ -303,7 +345,13 @@ function App() {
         <Panel rows={rows} loading={!rows.length && !error} selected={selected} onSelect={setSelected} />
         {selected
           ? <Detail key={`${selected.id}-${selected.nonce}`} patient={selected} rows={rows} onError={(e) => setError(e.message)} />
-          : <p className="card empty">Select a patient to see their care team.</p>}
+          : (
+            <div className="card empty">
+              <strong>Pick a patient</strong>
+              Select a row, or press Try me to open Grace Tanaka’s discharge path.
+              <p className="hint">HIGH risk = recent discharge with no follow-up scheduled.</p>
+            </div>
+          )}
       </div>
     </main>
   )
