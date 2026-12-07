@@ -1,0 +1,10 @@
+# Python: agent.py, workflow.py, ingest.py, relate_http.py, and evals/run.py
+# import only the standard library (json, os, sys, csv, urllib, datetime,
+# argparse, re, uuid, time, base64). No third-party pip packages are required.
+#
+# UI packages are installed via npm from ui/package.json / package-lock.json
+# (not pip). Locked versions:
+#   react==18.3.1
+#   react-dom==18.3.1
+#   vite==5.4.21                 (dev)
+#   @vitejs/plugin-react==4.7.0  (dev)

@@ -44,6 +44,7 @@ def result_fields(row):
 
 cypher("CREATE CONSTRAINT patient_id IF NOT EXISTS FOR (p:Patient) REQUIRE p.id IS UNIQUE")
 cypher("CREATE CONSTRAINT provider_id IF NOT EXISTS FOR (p:Provider) REQUIRE p.id IS UNIQUE")
+cypher("CREATE CONSTRAINT condition_code IF NOT EXISTS FOR (c:Condition) REQUIRE c.code IS UNIQUE")
 
 load("patients.csv", """
     UNWIND $rows AS r

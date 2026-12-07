@@ -1,30 +1,33 @@
 """Alert trigger and the workflow that responds to it.
 
   python3 workflow.py fire pt03 ["reason"]   fire an alert on a managed patient
-  python3 workflow.py run [--once]           handle open alerts (loops until Ctrl-C)
+  python3 workflow.py run [--once]           handle open alerts + 12h fill watches
 
 An alert is an Alert node linked to its Patient: the simulated discharge notification. The worker
 hands each open alert to the LLM agent (agent.py) and records what it produced on the alert.
-Status goes OPEN, RUNNING, then TRIAGED (or FAILED with the error). The UI's "Try me" and
-"Simulate notification" buttons create the same node, so a person, a script or the UI can start it.
+Status goes OPEN → RUNNING → WATCHING (12h pharmacy-fill watch) or FAILED.
+While WATCHING, the worker re-calls fetch_external(pharmacy_fills) on a short cadence so demo
+updates (e.g. mark metformin filled) are written into the summary when the graph changes.
 """
+import os
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from time import sleep
 
-from agent import run_agent
+from agent import fill_fingerprint, fetch_external, run_agent, watch_fill_check
 from relate_http import cypher
 
-# So the demo terminal shows each alert as it finishes (Python 3.7+).
 try:
     sys.stdout.reconfigure(line_buffering=True)
 except Exception:
     pass
 
 MANAGER = "cm1"
+WATCH_HOURS = float(os.environ.get("WATCH_HOURS", "12"))
+# Demo poll: re-check fills often so "mark filled" shows up without waiting hours.
+WATCH_POLL_SECONDS = int(os.environ.get("WATCH_POLL_SECONDS", "12"))
 
-# Only patients on the manager's panel can be alerted; no match means no alert.
 FIRE = """
 MATCH (:CareManager {id: $manager})-[:MANAGES]->(p:Patient {id: $patient})
 CREATE (a:Alert {id: $id, reason: $reason, status: 'OPEN', created_at: $now})-[:FOR]->(p)
@@ -34,12 +37,40 @@ OPEN_ALERTS = """
 MATCH (a:Alert {status: 'OPEN'})-[:FOR]->(p:Patient)
 RETURN a.id AS id, p.id AS patient ORDER BY a.created_at"""
 
-RUNNING = "MATCH (a:Alert {id: $id}) SET a.status = 'RUNNING'"
-
-TRIAGED = """
+RUNNING = """
 MATCH (a:Alert {id: $id})
-SET a.status = 'TRIAGED', a.summary = $summary, a.outreach = $outreach, a.steps = $steps,
-    a.care_gaps = $care_gaps, a.handled_at = $now"""
+SET a.status = 'RUNNING', a.phase = 'map', a.steps = [], a.error = null, a.force_check = false"""
+
+# After first triage, enter a 12h watch: keep re-checking pharmacy fills on the graph.
+WATCHING = """
+MATCH (a:Alert {id: $id})
+SET a.status = 'WATCHING', a.phase = 'watch', a.summary = $summary, a.outreach = $outreach,
+    a.steps = $steps, a.care_gaps = $care_gaps, a.handled_at = $now,
+    a.watch_until = $watch_until, a.fill_fingerprint = $fill_fingerprint,
+    a.last_fill_check = $now, a.force_check = false"""
+
+DUE_WATCHES = """
+MATCH (a:Alert {status: 'WATCHING'})-[:FOR]->(p:Patient)
+WHERE a.watch_until > $now AND (
+  coalesce(a.force_check, false) = true
+  OR a.last_fill_check IS NULL
+  OR a.last_fill_check <= $due
+)
+RETURN a.id AS id, p.id AS patient, a.fill_fingerprint AS fill_fingerprint,
+       a.summary AS summary, a.steps AS steps, a.outreach AS outreach
+ORDER BY a.created_at"""
+
+EXPIRE_WATCHES = """
+MATCH (a:Alert {status: 'WATCHING'})
+WHERE a.watch_until <= $now
+SET a.status = 'TRIAGED', a.phase = 'outreach', a.watch_note = 'Fill watch window closed'
+RETURN a.id AS id"""
+
+APPLY_WATCH = """
+MATCH (a:Alert {id: $id})
+SET a.summary = $summary, a.steps = $steps, a.fill_fingerprint = $fill_fingerprint,
+    a.last_fill_check = $now, a.force_check = false, a.phase = 'watch',
+    a.watch_note = $watch_note"""
 
 FAILED = "MATCH (a:Alert {id: $id}) SET a.status = 'FAILED', a.error = $error, a.handled_at = $now"
 
@@ -62,15 +93,47 @@ def handle_open_alerts():
         cypher(RUNNING, {"id": alert["id"]})
         try:
             result = run_agent(alert["patient"], alert_id=alert["id"])
-        except Exception as e:  # the worker must survive a failed run and show why on the alert
+        except Exception as e:
             cypher(FAILED, {"id": alert["id"], "error": str(e)[:500], "now": now()})
             print(f"{alert['patient']}: FAILED: {e}", flush=True)
             continue
-        cypher(TRIAGED, {"id": alert["id"], "now": now(), **result})
+        # Seed fill fingerprint from the graph after the first pharmacy pull (or seed now).
+        fills = fetch_external(alert["patient"], "pharmacy_fills")
+        fp = fill_fingerprint(fills)
+        until = (datetime.now(timezone.utc) + timedelta(hours=WATCH_HOURS)).isoformat()
+        cypher(WATCHING, {
+            "id": alert["id"], "now": now(), "watch_until": until, "fill_fingerprint": fp,
+            "summary": result["summary"], "outreach": result["outreach"],
+            "steps": result["steps"], "care_gaps": result.get("care_gaps") or [],
+        })
         gaps = result.get("care_gaps") or []
-        print(f"{alert['patient']}: TRIAGED steps={result['steps']} care_gaps={gaps}", flush=True)
+        print(f"{alert['patient']}: WATCHING {WATCH_HOURS}h fills={fp} steps={result['steps']} care_gaps={gaps}",
+              flush=True)
         print(result["summary"], flush=True)
         print(flush=True)
+
+
+def handle_fill_watches():
+    stamp = datetime.now(timezone.utc)
+    due = (stamp - timedelta(seconds=WATCH_POLL_SECONDS)).isoformat()
+    for row in cypher(EXPIRE_WATCHES, {"now": stamp.isoformat()}):
+        print(f"alert {row['id']}: watch window closed → TRIAGED", flush=True)
+    for watch in cypher(DUE_WATCHES, {"now": stamp.isoformat(), "due": due}):
+        print(f"{watch['patient']}: fill watch check…", flush=True)
+        try:
+            result = watch_fill_check(
+                watch["patient"], watch["id"], watch.get("fill_fingerprint"),
+                watch.get("summary"), watch.get("steps"),
+            )
+        except Exception as e:
+            print(f"{watch['patient']}: watch check FAILED: {e}", flush=True)
+            continue
+        note = "Fill status changed — summary updated" if result["changed"] else "No fill change"
+        cypher(APPLY_WATCH, {
+            "id": watch["id"], "now": now(), "summary": result["summary"], "steps": result["steps"],
+            "fill_fingerprint": result["fill_fingerprint"], "watch_note": note,
+        })
+        print(f"{watch['patient']}: {note} · {result['note']}", flush=True)
 
 
 if __name__ == "__main__":
@@ -80,6 +143,7 @@ if __name__ == "__main__":
     elif args[:1] == ["run"]:
         while True:
             handle_open_alerts()
+            handle_fill_watches()
             if "--once" in args:
                 break
             sleep(2)
