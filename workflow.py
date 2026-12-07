@@ -33,9 +33,11 @@ MATCH (:CareManager {id: $manager})-[:MANAGES]->(p:Patient {id: $patient})
 CREATE (a:Alert {id: $id, reason: $reason, status: 'OPEN', created_at: $now})-[:FOR]->(p)
 RETURN a.id AS id"""
 
+# Claim OPEN and orphaned RUNNING (worker died mid-agent). One worker assumed.
 OPEN_ALERTS = """
-MATCH (a:Alert {status: 'OPEN'})-[:FOR]->(p:Patient)
-RETURN a.id AS id, p.id AS patient ORDER BY a.created_at"""
+MATCH (a:Alert)-[:FOR]->(p:Patient)
+WHERE a.status IN ['OPEN', 'RUNNING']
+RETURN a.id AS id, p.id AS patient, a.status AS status ORDER BY a.created_at"""
 
 RUNNING = """
 MATCH (a:Alert {id: $id})
@@ -57,7 +59,8 @@ WHERE a.watch_until > $now AND (
   OR a.last_fill_check <= $due
 )
 RETURN a.id AS id, p.id AS patient, a.fill_fingerprint AS fill_fingerprint,
-       a.summary AS summary, a.steps AS steps, a.outreach AS outreach
+       a.summary AS summary, a.steps AS steps, a.outreach AS outreach,
+       a.watch_note AS watch_note
 ORDER BY a.created_at"""
 
 EXPIRE_WATCHES = """
@@ -89,7 +92,10 @@ def fire(patient, reason):
 
 def handle_open_alerts():
     for alert in cypher(OPEN_ALERTS):
-        print(f"{alert['patient']}: RUNNING…", flush=True)
+        if alert.get("status") == "RUNNING":
+            print(f"{alert['patient']}: reclaiming stuck RUNNING…", flush=True)
+        else:
+            print(f"{alert['patient']}: RUNNING…", flush=True)
         cypher(RUNNING, {"id": alert["id"]})
         try:
             result = run_agent(alert["patient"], alert_id=alert["id"])
@@ -128,7 +134,12 @@ def handle_fill_watches():
         except Exception as e:
             print(f"{watch['patient']}: watch check FAILED: {e}", flush=True)
             continue
-        note = "Fill status changed — summary updated" if result["changed"] else "No fill change"
+        if result["changed"]:
+            note = "Fill status changed — summary updated"
+        else:
+            # Keep a prior change banner visible for the demo; don't clobber it on quiet polls.
+            prev = watch.get("watch_note") or ""
+            note = prev if "changed" in prev.lower() else "No fill change"
         cypher(APPLY_WATCH, {
             "id": watch["id"], "now": now(), "summary": result["summary"], "steps": result["steps"],
             "fill_fingerprint": result["fill_fingerprint"], "watch_note": note,
@@ -142,8 +153,12 @@ if __name__ == "__main__":
         fire(args[1], args[2] if len(args) == 3 else "Simulated discharge notification")
     elif args[:1] == ["run"]:
         while True:
-            handle_open_alerts()
-            handle_fill_watches()
+            try:
+                handle_open_alerts()
+                handle_fill_watches()
+            except Exception as e:
+                # Keep the loop alive across Relate blips / unexpected tool errors.
+                print(f"worker loop error: {e}", flush=True)
             if "--once" in args:
                 break
             sleep(2)

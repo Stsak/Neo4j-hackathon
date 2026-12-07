@@ -651,7 +651,11 @@ function DemoDetail({ patient, rows, onError }) {
       .then((r) => setContext(r[0]))
       .catch(onError)
 
-  useEffect(() => { loadContext() }, [])
+  useEffect(() => {
+    loadContext()
+    const timer = setInterval(loadContext, 4000)
+    return () => clearInterval(timer)
+  }, [patient.id])
 
   useEffect(() => {
     if (!target) return setPath(null)
@@ -787,10 +791,18 @@ function OpsCase({ patient, status, onStatus, onOpenDemo, onError }) {
   const [context, setContext] = useState(null)
 
   useEffect(() => {
+    let cancelled = false
     setContext(null)
     cypher(CONTEXT, { id: patient.id })
-      .then((r) => setContext(r[0]))
-      .catch((e) => onError(e.message))
+      .then((r) => { if (!cancelled) setContext(r[0]) })
+      .catch((e) => { if (!cancelled) onError(e.message) })
+    // Re-read the graph periodically so writeback / clears don't leave a stale banner.
+    const timer = setInterval(() => {
+      cypher(CONTEXT, { id: patient.id })
+        .then((r) => { if (!cancelled) setContext(r[0]) })
+        .catch(() => {})
+    }, 4000)
+    return () => { cancelled = true; clearInterval(timer) }
   }, [patient.id])
 
   const mapGaps = context?.map_gaps || []
@@ -882,12 +894,12 @@ function OpsCase({ patient, status, onStatus, onOpenDemo, onError }) {
         <button
           type="button"
           className="primary"
-          onClick={() => onOpenDemo(patient, { run: patient.risk === 'HIGH' })}
+          onClick={() => onOpenDemo(patient, { run: false })}
         >
           Inspect on graph map →
         </button>
         <p className="hint">
-          Flip into the demo view to see missing edges, the agent run, and writeback.
+          Flip into the demo view to see missing edges and the agent. Use See how it works / Try me to fire a new alert.
         </p>
       </div>
     </section>
@@ -906,21 +918,35 @@ function OpsView({
 }) {
   const [filter, setFilter] = useState('action')
 
-  const filtered = useMemo(() => {
-    if (filter === 'action') return rows.filter((r) => r.risk === 'HIGH' || r.risk === 'MEDIUM')
-    if (filter === 'stable') return rows.filter((r) => r.risk === 'LOW')
+  const rowsForFilter = (nextFilter) => {
+    if (nextFilter === 'action') return rows.filter((r) => r.risk === 'HIGH' || r.risk === 'MEDIUM')
+    if (nextFilter === 'stable') return rows.filter((r) => r.risk === 'LOW')
     return rows
-  }, [rows, filter])
+  }
+
+  const filtered = useMemo(() => rowsForFilter(filter), [rows, filter])
 
   const actionCount = rows.filter((r) => r.risk === 'HIGH').length
 
+  const selectInFilter = (list) => {
+    if (!list.length) {
+      setSelected(null)
+      return
+    }
+    if (selected && list.some((r) => r.id === selected.id)) return
+    const grace = list.find((r) => r.id === 'pt07')
+    setSelected(grace || list[0])
+  }
+
+  // Initial / panel reload: land on someone in the active filter.
   useEffect(() => {
-    if (!rows.length) return
-    if (selected && rows.some((r) => r.id === selected.id)) return
-    const grace = rows.find((r) => r.id === 'pt07')
-    const first = rows.find((r) => r.risk === 'HIGH') || rows[0]
-    setSelected(grace || first)
+    selectInFilter(filtered)
   }, [rows])
+
+  const setQueueFilter = (next) => {
+    setFilter(next)
+    selectInFilter(rowsForFilter(next))
+  }
 
   return (
     <main className="page ops-page">
@@ -984,7 +1010,7 @@ function OpsView({
                   role="tab"
                   aria-selected={filter === f.id}
                   className={filter === f.id ? 'active' : ''}
-                  onClick={() => setFilter(f.id)}
+                  onClick={() => setQueueFilter(f.id)}
                 >
                   {f.label}
                 </button>
@@ -1083,10 +1109,13 @@ function App() {
   const setStatus = (id, status) => setStatuses((prev) => ({ ...prev, [id]: status }))
 
   const openDemo = async (patient, { run = false } = {}) => {
+    // Flip into the graph demo immediately so the CTA doesn't feel stuck on Work queue.
+    setSelected({ ...patient, nonce: Date.now() })
+    setView('demo')
+    if (!run) return
     try {
-      if (run) await simulateNotification(patient.id)
+      await simulateNotification(patient.id)
       setSelected({ ...patient, nonce: Date.now() })
-      setView('demo')
     } catch (e) {
       setError(e.message)
     }
