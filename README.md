@@ -13,7 +13,7 @@ A care manager owns a panel of 20 patients. The **Work queue** prioritizes who n
 3. It decides whether to fetch external data: claims and pharmacy fills (a synthetic feed in `data/external.json`, standing in for payer and pharmacy APIs) and a live openFDA drug recall lookup.
 4. It writes a summary tailored to the patient's condition types and an outreach draft. The UI shows the tools the agent chose to call, in order.
 5. **Writeback.** When a traversed condition has no treating provider on the care team, the agent writes `(Patient)-[:HAS_CARE_GAP]->(Condition)` (and `(Alert)-[:FLAGGED_GAP]->(Condition)`). The patient view also shows **care gaps on the map** as soon as you open them (missing `TREATS` edge on the care team), and marks them when the agent writes them back.
-6. **12-hour fill watch.** After the first triage the alert stays **WATCHING** for 12 hours. The worker keeps re-calling `fetch_external(pharmacy_fills)` (fills live as `(Patient)-[:HAS_FILL]->(Fill)` on Relate). Even after a successful pull it checks again; if status changes, it appends a **Fill watch update** to the summary. Demo control: **Mark metformin filled** then **Check fills now**.
+6. **12-hour fill watch (30 min for demo).** After the first triage the alert stays **WATCHING** — product story is 12 hours; local demo defaults to 30 minutes and re-checks fills about every 20 seconds (`WATCH_HOURS` / `WATCH_POLL_SECONDS`). The worker keeps re-calling `fetch_external(pharmacy_fills)` (fills live as `(Patient)-[:HAS_FILL]->(Fill)` on Relate). Even after a successful pull it checks again; if status changes, it appends a **Fill watch update** to the summary. Demo control: **Mark metformin filled** then **Check fills now**.
 
 The model chooses what to fetch; there is no fixed sequence in the code.
 
@@ -40,18 +40,19 @@ Without `LLM_MODEL` the alert is marked FAILED and the UI shows why. A placehold
 
 ## Demo (happy path)
 
-Needs the `relate` CLI, Python 3.9+, Node 18+, and a filled-in `.env`. No Python packages.
+Needs the `relate` CLI, Python 3.9+, Node 18+, a filled-in `.env`, and (for the live trace timeline) `pip install -r requirements.txt`.
 
 ```bash
 export RELATE_AUTH=relate:demo
+pip install -r requirements.txt                 # OpenTelemetry + FastAPI for the in-app timeline
 relate serve --http 7474 --database ./care.rl   # terminal 1
 python3 ingest.py && python3 workflow.py run    # terminal 2 (re-ingest before any recording)
 cd ui && npm install && npm run dev             # terminal 3 → open the printed URL
 ```
 
-Start in the **Work queue** (coordinator panel). Open Grace Tanaka, then **See how it works · Grace** or **Inspect on graph map →** to flip into the **Graph demo**. From the demo, press **Try me · Grace Tanaka** (always pt07 while she is HIGH) or **Simulate discharge notification**. Open **Dashboard** anytime for session summaries and per-session tool-call traces.
+Start in the **Work queue**. Open **Grace Tanaka**, review the patient drill-down (dates, fills, problems, care-team map with the dashed diabetes gap), then **Run agent →** / **Open graph →**. HIGH and MEDIUM cases can run the agent; LOW is view-only. Open **Dashboard** for session summaries. Full timed talk track: [`DEMO_SCRIPT.md`](./DEMO_SCRIPT.md).
 
-**Expected on pt07:** map shows a Type 2 diabetes care gap (no endocrinologist). The agent traverses diabetes and CKD, pulls pharmacy fills, looks up metformin (and usually losartan), writes `HAS_CARE_GAP` for diabetes, and drafts outreach about the rising A1C and overdue fill. Depression never appears.
+**Expected on pt07:** map shows a Type 2 diabetes care gap (no endocrinologist). The agent traverses diabetes and CKD, pulls pharmacy fills, looks up metformin (and usually losartan), writes `HAS_CARE_GAP` for diabetes, and drafts outreach about the rising A1C and overdue fill. Depression never appears. Trace timeline shows one `agent.turn` per think-act iteration under `workflow.alert`.
 
 **Re-run `python3 ingest.py` right before a recording.** Dates in `data/` are relative to ingest day; an old ingest slowly turns MEDIUM patients LOW.
 
@@ -73,22 +74,32 @@ python3 evals/run.py --live     # all cases live (API cost)
 
 `--graph` is the cheap structural benchmark. `--live` / `--smoke` also check tool steps, must-not phrases, and that care gaps were written back. Results go to `evals/last_run.jsonl` (gitignored).
 
+## Observability (in-app OpenTelemetry)
+
+Cascade ships an **in-process** tracer — no Collector, Jaeger, or Grafana.
+
+1. `pip install -r requirements.txt`
+2. Run the worker as usual: `python3 workflow.py run` (starts a tiny FastAPI receiver on `127.0.0.1:4318`)
+3. Open the UI. The **Work queue** shows a live **Trace timeline** under the case panel; Graph demo / Sessions also poll the same feed.
+
+**What the dashboard shows.** Root `workflow.alert` with one `agent.turn` child per think-act iteration (labeled `#1`, `#2`, …); each turn nests that iteration’s `llm.chat` and `tool.*` spans, plus optional `neo4j.query` children. Fill-watch polls appear as `workflow.fill_watch` → `watch.fill_check` → `tool.fetch_external`. The UI polls `GET /otel/api/traces` every 2s (Vite proxies `/otel` → the worker). You can also POST OTLP/HTTP **JSON** to `POST /v1/traces` on that port; protobuf is not supported.
+
+Env knobs: `OTEL_HTTP_PORT` (default `4318`), `OTEL_NEO4J_SPANS=0` to disable Cypher child spans, `OTEL_SPAN_BUFFER` for ring-buffer size. Fill-watch defaults stay **12h story / 30 min demo, 20s poll**.
+
 ## Layout
 
 - `data/`: synthetic CSVs for the panel, providers, care links, discharges, conditions (with the measure each is monitored by and the provider who treats it), patient conditions and measurement history, plus `external.json`, the synthetic claims and pharmacy feed.
 - `relate_http.py`: the one helper that sends Cypher to Relate's HTTP Query API.
 - `ingest.py`: loads `data/` with `UNWIND` and `MERGE`.
 - `agent.py`: the LLM agent: its tools, the graph queries behind them, the tool-calling loop, and care-gap writeback.
-- `workflow.py`: fires alerts and runs the worker that hands them to the agent and records the result.
+- `workflow.py`: fires alerts and runs the worker that hands them to the agent and records the result; also hosts the in-process OTel HTTP API.
+- `telemetry.py`: OpenTelemetry setup, in-memory span store, OTLP/JSON receiver, `/api/traces` for the UI.
 - `evals/`: hand-authored cases plus `run.py` for graph and live scoring.
-- `ui/`: Vite + React. `vite.config.js` proxies `/relate` to the server and adds the credential, so no secret reaches the browser. `src/App.jsx` holds the Cypher queries and the whole UI.
+- `ui/`: Vite + React. `vite.config.js` proxies `/relate` to Relate and `/otel` to the worker OTel API. `src/App.jsx` holds the Cypher queries and the whole UI.
 
-## Talk track (~90s)
+## Talk track (~2 min)
 
-1. **Work queue** — a coordinator’s day: who needs follow-up, why, next action. Without this, every discharge is a chart chase.
-2. **Open Grace Tanaka** — coverage signal is a **missing `TREATS` edge** on the Relate care-team map (dashed gap node).
-3. **Flip to Graph demo / Try me** — live agentic workflow on the Alert node: Read map → Traverse graph → Pull signals → Write gaps → Draft outreach. Tool calls stream while RUNNING; missing `TREATS` edges write `HAS_CARE_GAP` as soon as traverse finds them.
-4. **Close** — coordinator is ready to schedule and message, not still retrieving. Graph + agent turn retrieval into coordination.
+See [`DEMO_SCRIPT.md`](./DEMO_SCRIPT.md) for the timed click path (Work queue → Grace drill-down → Run agent → WATCHING packet → multi-turn OTel timeline; optional Clara contrast + fill-watch).
 
 ## Limits
 
