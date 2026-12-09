@@ -1,12 +1,12 @@
 """Alert trigger and the workflow that responds to it.
 
   python3 workflow.py fire pt03 ["reason"]   fire an alert on a managed patient
-  python3 workflow.py run [--once]           handle open alerts + 12h fill watches
+  python3 workflow.py run [--once]           handle open alerts + fill watches
 
 An alert is an Alert node linked to its Patient: the simulated discharge notification. The worker
 hands each open alert to the LLM agent (agent.py) and records what it produced on the alert.
-Status goes OPEN → RUNNING → WATCHING (12h pharmacy-fill watch) or FAILED.
-While WATCHING, the worker re-calls fetch_external(pharmacy_fills) on a short cadence so demo
+Status goes OPEN → RUNNING → WATCHING (12h story / 30m demo fill watch) or FAILED.
+While WATCHING, the worker re-calls fetch_external(pharmacy_fills) about every 20s so demo
 updates (e.g. mark metformin filled) are written into the summary when the graph changes.
 """
 import os
@@ -17,6 +17,7 @@ from time import sleep
 
 from agent import fill_fingerprint, fetch_external, run_agent, watch_fill_check
 from relate_http import cypher
+from telemetry import get_tracer, mark_error, mark_ok, start_http_server
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -24,9 +25,10 @@ except Exception:
     pass
 
 MANAGER = "cm1"
-WATCH_HOURS = float(os.environ.get("WATCH_HOURS", "12"))
+# Product story is a 12h post-discharge fill watch; demo default is 30 minutes.
+WATCH_HOURS = float(os.environ.get("WATCH_HOURS", "0.5"))
 # Demo poll: re-check fills often so "mark filled" shows up without waiting hours.
-WATCH_POLL_SECONDS = int(os.environ.get("WATCH_POLL_SECONDS", "12"))
+WATCH_POLL_SECONDS = int(os.environ.get("WATCH_POLL_SECONDS", "20"))
 
 FIRE = """
 MATCH (:CareManager {id: $manager})-[:MANAGES]->(p:Patient {id: $patient})
@@ -43,7 +45,7 @@ RUNNING = """
 MATCH (a:Alert {id: $id})
 SET a.status = 'RUNNING', a.phase = 'map', a.steps = [], a.error = null, a.force_check = false"""
 
-# After first triage, enter a 12h watch: keep re-checking pharmacy fills on the graph.
+# After first triage, enter fill watch: keep re-checking pharmacy fills on the graph.
 WATCHING = """
 MATCH (a:Alert {id: $id})
 SET a.status = 'WATCHING', a.phase = 'watch', a.summary = $summary, a.outreach = $outreach,
@@ -91,32 +93,40 @@ def fire(patient, reason):
 
 
 def handle_open_alerts():
+    tracer = get_tracer()
     for alert in cypher(OPEN_ALERTS):
         if alert.get("status") == "RUNNING":
             print(f"{alert['patient']}: reclaiming stuck RUNNING…", flush=True)
         else:
             print(f"{alert['patient']}: RUNNING…", flush=True)
         cypher(RUNNING, {"id": alert["id"]})
-        try:
-            result = run_agent(alert["patient"], alert_id=alert["id"])
-        except Exception as e:
-            cypher(FAILED, {"id": alert["id"], "error": str(e)[:500], "now": now()})
-            print(f"{alert['patient']}: FAILED: {e}", flush=True)
-            continue
-        # Seed fill fingerprint from the graph after the first pharmacy pull (or seed now).
-        fills = fetch_external(alert["patient"], "pharmacy_fills")
-        fp = fill_fingerprint(fills)
-        until = (datetime.now(timezone.utc) + timedelta(hours=WATCH_HOURS)).isoformat()
-        cypher(WATCHING, {
-            "id": alert["id"], "now": now(), "watch_until": until, "fill_fingerprint": fp,
-            "summary": result["summary"], "outreach": result["outreach"],
-            "steps": result["steps"], "care_gaps": result.get("care_gaps") or [],
-        })
-        gaps = result.get("care_gaps") or []
-        print(f"{alert['patient']}: WATCHING {WATCH_HOURS}h fills={fp} steps={result['steps']} care_gaps={gaps}",
-              flush=True)
-        print(result["summary"], flush=True)
-        print(flush=True)
+        with tracer.start_as_current_span("workflow.alert") as wsp:
+            wsp.set_attribute("patient.id", alert["patient"])
+            wsp.set_attribute("alert.id", alert["id"])
+            wsp.set_attribute("input.summary", f"handle OPEN→RUNNING for {alert['patient']}")
+            try:
+                result = run_agent(alert["patient"], alert_id=alert["id"])
+            except Exception as e:
+                cypher(FAILED, {"id": alert["id"], "error": str(e)[:500], "now": now()})
+                mark_error(wsp, e)
+                print(f"{alert['patient']}: FAILED: {e}", flush=True)
+                continue
+            # Seed fill fingerprint from the graph after the first pharmacy pull (or seed now).
+            fills = fetch_external(alert["patient"], "pharmacy_fills")
+            fp = fill_fingerprint(fills)
+            until = (datetime.now(timezone.utc) + timedelta(hours=WATCH_HOURS)).isoformat()
+            cypher(WATCHING, {
+                "id": alert["id"], "now": now(), "watch_until": until, "fill_fingerprint": fp,
+                "summary": result["summary"], "outreach": result["outreach"],
+                "steps": result["steps"], "care_gaps": result.get("care_gaps") or [],
+            })
+            gaps = result.get("care_gaps") or []
+            wsp.set_attribute("output.summary", f"WATCHING · gaps={gaps}")
+            mark_ok(wsp)
+            print(f"{alert['patient']}: WATCHING {WATCH_HOURS}h fills={fp} steps={result['steps']} care_gaps={gaps}",
+                  flush=True)
+            print(result["summary"], flush=True)
+            print(flush=True)
 
 
 def handle_fill_watches():
@@ -124,27 +134,37 @@ def handle_fill_watches():
     due = (stamp - timedelta(seconds=WATCH_POLL_SECONDS)).isoformat()
     for row in cypher(EXPIRE_WATCHES, {"now": stamp.isoformat()}):
         print(f"alert {row['id']}: watch window closed → TRIAGED", flush=True)
+    tracer = get_tracer()
     for watch in cypher(DUE_WATCHES, {"now": stamp.isoformat(), "due": due}):
         print(f"{watch['patient']}: fill watch check…", flush=True)
-        try:
-            result = watch_fill_check(
-                watch["patient"], watch["id"], watch.get("fill_fingerprint"),
-                watch.get("summary"), watch.get("steps"),
-            )
-        except Exception as e:
-            print(f"{watch['patient']}: watch check FAILED: {e}", flush=True)
-            continue
-        if result["changed"]:
-            note = "Fill status changed — summary updated"
-        else:
-            # Keep a prior change banner visible for the demo; don't clobber it on quiet polls.
-            prev = watch.get("watch_note") or ""
-            note = prev if "changed" in prev.lower() else "No fill change"
-        cypher(APPLY_WATCH, {
-            "id": watch["id"], "now": now(), "summary": result["summary"], "steps": result["steps"],
-            "fill_fingerprint": result["fill_fingerprint"], "watch_note": note,
-        })
-        print(f"{watch['patient']}: {note} · {result['note']}", flush=True)
+        with tracer.start_as_current_span("workflow.fill_watch") as wsp:
+            wsp.set_attribute("patient.id", watch["patient"])
+            wsp.set_attribute("alert.id", watch["id"])
+            wsp.set_attribute("input.summary", "scheduled fill re-check")
+            try:
+                result = watch_fill_check(
+                    watch["patient"], watch["id"], watch.get("fill_fingerprint"),
+                    watch.get("summary"), watch.get("steps"),
+                )
+            except Exception as e:
+                mark_error(wsp, e)
+                print(f"{watch['patient']}: watch check FAILED: {e}", flush=True)
+                continue
+            if result["changed"]:
+                note = "Fill status changed — summary updated"
+                log_note = note
+            else:
+                # Keep a prior change banner visible for the demo; don't clobber it on quiet polls.
+                prev = watch.get("watch_note") or ""
+                note = prev if "changed" in prev.lower() else "No fill change"
+                log_note = "No fill change"
+            cypher(APPLY_WATCH, {
+                "id": watch["id"], "now": now(), "summary": result["summary"], "steps": result["steps"],
+                "fill_fingerprint": result["fill_fingerprint"], "watch_note": note,
+            })
+            wsp.set_attribute("output.summary", log_note)
+            mark_ok(wsp)
+            print(f"{watch['patient']}: {log_note} · {result['note']}", flush=True)
 
 
 if __name__ == "__main__":
@@ -152,6 +172,7 @@ if __name__ == "__main__":
     if args[:1] == ["fire"] and len(args) in (2, 3):
         fire(args[1], args[2] if len(args) == 3 else "Simulated discharge notification")
     elif args[:1] == ["run"]:
+        start_http_server()
         while True:
             try:
                 handle_open_alerts()

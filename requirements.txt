@@ -1,7 +1,10 @@
-# Python: agent.py, workflow.py, ingest.py, relate_http.py, and evals/run.py
-# import only the standard library (json, os, sys, csv, urllib, datetime,
-# argparse, re, uuid, time, base64). No third-party pip packages are required.
-#
+# Core Cascade scripts (agent, workflow, ingest, evals) still run on the stdlib.
+# Observability extras power the in-process OpenTelemetry dashboard served by workflow.py:
+opentelemetry-api>=1.27.0
+opentelemetry-sdk>=1.27.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+
 # UI packages are installed via npm from ui/package.json / package-lock.json
 # (not pip). Locked versions:
 #   react==18.3.1

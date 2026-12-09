@@ -21,6 +21,13 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 from relate_http import cypher
+from telemetry import (
+    get_tracer,
+    mark_error,
+    mark_ok,
+    summarize_llm_message,
+    summarize_messages,
+)
 
 
 def _load_dotenv():
@@ -256,7 +263,7 @@ TOOL_SPECS = [
          "and is written back as HAS_CARE_GAP.",
          condition_code={"type": "string", "description": "A code from the patient's conditions list"}),
     tool("fetch_external",
-         "Fetch outside claims, or pharmacy fills from the Relate Fill graph (re-check during the 12h watch).",
+         "Fetch outside claims, or pharmacy fills from the Relate Fill graph (re-check during the fill watch).",
          source={"type": "string", "enum": ["claims", "pharmacy_fills"]}),
     tool("lookup_public_health",
          "Look up public FDA recall records for a drug named in fills or the plan.",
@@ -270,21 +277,53 @@ TOOL_SPECS = [
 def chat(messages):
     if not os.environ.get("LLM_MODEL"):
         raise RuntimeError("Set LLM_MODEL (and LLM_API_KEY, LLM_BASE_URL) to choose the model")
+    model = os.environ["LLM_MODEL"]
     headers = {"Content-Type": "application/json"}
     if os.environ.get("LLM_API_KEY"):
         headers["Authorization"] = "Bearer " + os.environ["LLM_API_KEY"]
     base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
-    body = json.dumps({"model": os.environ["LLM_MODEL"], "messages": messages, "tools": TOOL_SPECS}).encode()
-    try:
-        with urllib.request.urlopen(urllib.request.Request(f"{base}/chat/completions", body, headers), timeout=120) as res:
-            return json.load(res)["choices"][0]["message"]
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"LLM API error {e.code}: {e.read().decode()[:300]}")
+    body = json.dumps({"model": model, "messages": messages, "tools": TOOL_SPECS}).encode()
+    tracer = get_tracer()
+    with tracer.start_as_current_span("llm.chat") as sp:
+        sp.set_attribute("llm.model", model)
+        sp.set_attribute("input.summary", summarize_messages(messages))
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/chat/completions", body, headers), timeout=120
+            ) as res:
+                message = json.load(res)["choices"][0]["message"]
+            sp.set_attribute("output.summary", summarize_llm_message(message))
+            mark_ok(sp)
+            return message
+        except urllib.error.HTTPError as e:
+            err = RuntimeError(f"LLM API error {e.code}: {e.read().decode()[:300]}")
+            mark_error(sp, err)
+            raise err
+        except Exception as e:
+            mark_error(sp, e)
+            raise
+
+
+def _tool_result_status(result):
+    if isinstance(result, dict) and result.get("error"):
+        return f"error: {result['error']}"
+    if isinstance(result, list):
+        return f"ok · {len(result)} item(s)"
+    if isinstance(result, dict):
+        if "care_gap" in result:
+            return f"ok · care_gap={result.get('care_gap')}"
+        return f"ok · keys={','.join(list(result)[:6])}"
+    return "ok"
 
 
 def run_agent(patient_id, alert_id=None):
-    """Returns {summary, outreach, steps, care_gaps}. Streams phase/steps onto the Alert while running."""
-    # Drop prior writebacks so the UI shows structural map gaps until this run writes new ones.
+    """Returns {summary, outreach, steps, care_gaps}. Streams phase/steps onto the Alert while running.
+
+    Each think-act iteration opens its own agent.turn span (parent is workflow.alert from the
+    worker). That turn's llm.chat + tool.* spans nest as children.
+    """
+    tracer = get_tracer()
+    # Setup stays under the parent workflow.alert span — not inside a turn.
     cypher(CLEAR_GAPS, {"patient": patient_id})
     progress(alert_id, [], "map")
     context = cypher(CONTEXT, {"id": patient_id})[0]
@@ -292,37 +331,81 @@ def run_agent(patient_id, alert_id=None):
                 {"role": "user", "content": "Discharge notification received. Patient map:\n" + json.dumps(context)}]
     steps = []
     gap_codes = []
-    for _ in range(MAX_STEPS):
-        message = chat(messages)
-        messages.append(message)
-        for call in message.get("tool_calls") or []:
-            name, args = call["function"]["name"], json.loads(call["function"]["arguments"] or "{}")
-            if name == "finish":
-                progress(alert_id, steps, "write")
-                care_gaps = write_care_gaps(patient_id, gap_codes, alert_id)
-                progress(alert_id, steps, "outreach")
-                return {"summary": args["summary"], "outreach": args["outreach"],
-                        "steps": steps, "care_gaps": [g["code"] for g in care_gaps]}
-            steps.append(f"{name}({', '.join(map(str, args.values()))})")
-            if name == "traverse_condition":
-                phase = "traverse"
-            elif name in ("fetch_external", "lookup_public_health"):
-                phase = "signals"
-            else:
-                phase = "traverse"
-            progress(alert_id, steps, phase)
+    for turn_index in range(1, MAX_STEPS + 1):
+        with tracer.start_as_current_span("agent.turn") as turn_span:
+            turn_span.set_attribute("patient.id", patient_id)
+            if alert_id:
+                turn_span.set_attribute("alert.id", alert_id)
+            turn_span.set_attribute("agent.turn_index", turn_index)
+            turn_span.set_attribute("input.summary", f"turn {turn_index} · discharge alert for {patient_id}")
             try:
-                result = TOOLS[name](patient_id, **args)  # patient_id is bound here, never taken from the model
-            except Exception as e:  # a failed tool is information for the model, not a crash
-                result = {"error": str(e)}
-            if name == "traverse_condition" and isinstance(result, dict) and result.get("care_gap") and result.get("code"):
-                if result["code"] not in gap_codes:
-                    gap_codes.append(result["code"])
-                    write_one_gap(patient_id, result["code"], alert_id)
-                    progress(alert_id, steps, "write")
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
-        if not message.get("tool_calls"):
-            messages.append({"role": "user", "content": "Call finish with your summary and outreach."})
+                message = chat(messages)
+                messages.append(message)
+                tool_names = []
+                for call in message.get("tool_calls") or []:
+                    name, args = call["function"]["name"], json.loads(call["function"]["arguments"] or "{}")
+                    arg_summary = ", ".join(f"{k}={v}" for k, v in args.items())
+                    tool_names.append(name)
+                    if name == "finish":
+                        with tracer.start_as_current_span("tool.finish") as tsp:
+                            tsp.set_attribute("tool.name", "finish")
+                            tsp.set_attribute("tool.args", arg_summary[:300])
+                            tsp.set_attribute("input.summary", arg_summary[:160])
+                            progress(alert_id, steps, "write")
+                            care_gaps = write_care_gaps(patient_id, gap_codes, alert_id)
+                            progress(alert_id, steps, "outreach")
+                            out = {"summary": args["summary"], "outreach": args["outreach"],
+                                   "steps": steps, "care_gaps": [g["code"] for g in care_gaps]}
+                            tsp.set_attribute("tool.result_status", "ok")
+                            tsp.set_attribute("output.summary", (args.get("summary") or "")[:160])
+                            mark_ok(tsp)
+                        turn_span.set_attribute(
+                            "output.summary",
+                            f"finished · gaps={out['care_gaps']}",
+                        )
+                        mark_ok(turn_span)
+                        return out
+                    steps.append(f"{name}({', '.join(map(str, args.values()))})")
+                    if name == "traverse_condition":
+                        phase = "traverse"
+                    elif name in ("fetch_external", "lookup_public_health"):
+                        phase = "signals"
+                    else:
+                        phase = "traverse"
+                    progress(alert_id, steps, phase)
+                    with tracer.start_as_current_span(f"tool.{name}") as tsp:
+                        tsp.set_attribute("tool.name", name)
+                        tsp.set_attribute("tool.args", arg_summary[:300])
+                        tsp.set_attribute("input.summary", arg_summary[:160])
+                        try:
+                            # patient_id is bound here, never taken from the model
+                            result = TOOLS[name](patient_id, **args)
+                            status = _tool_result_status(result)
+                            tsp.set_attribute("tool.result_status", status)
+                            tsp.set_attribute("output.summary", status)
+                            mark_ok(tsp)
+                        except Exception as e:  # a failed tool is information for the model, not a crash
+                            result = {"error": str(e)}
+                            tsp.set_attribute("tool.result_status", f"error: {e}")
+                            mark_error(tsp, e)
+                    if name == "traverse_condition" and isinstance(result, dict) and result.get("care_gap") and result.get("code"):
+                        if result["code"] not in gap_codes:
+                            gap_codes.append(result["code"])
+                            write_one_gap(patient_id, result["code"], alert_id)
+                            progress(alert_id, steps, "write")
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
+                if not message.get("tool_calls"):
+                    messages.append({"role": "user", "content": "Call finish with your summary and outreach."})
+                    turn_span.set_attribute("output.summary", "no tool calls · nudged finish")
+                else:
+                    turn_span.set_attribute(
+                        "output.summary",
+                        f"tools[{', '.join(tool_names)}]",
+                    )
+                mark_ok(turn_span)
+            except Exception as e:
+                mark_error(turn_span, e)
+                raise
     raise RuntimeError(f"The agent did not finish within {MAX_STEPS} steps")
 
 
@@ -341,29 +424,52 @@ def summarize_fills(fills):
 
 
 def watch_fill_check(patient_id, alert_id, prior_fingerprint, prior_summary, prior_steps):
-    """Re-call pharmacy_fills inside the 12h watch; write changes into the Alert summary."""
-    steps = list(prior_steps or [])
-    steps.append("fetch_external(pharmacy_fills)@watch")
-    progress(alert_id, steps, "watch")
-    fills = fetch_external(patient_id, "pharmacy_fills")
-    fp = fill_fingerprint(fills)
-    changed = fp != (prior_fingerprint or "")
-    note = summarize_fills(fills)
-    summary = prior_summary or ""
-    if changed:
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        block = f"\n\nFill watch update ({stamp}):\n{note}"
-        if "Fill watch update" in summary:
-            # Replace the latest watch block for a clean demo surface.
-            head = summary.split("\n\nFill watch update", 1)[0]
-            summary = head + block
-        else:
-            summary = summary + block
-    return {
-        "changed": changed,
-        "fills": fills,
-        "fill_fingerprint": fp,
-        "summary": summary,
-        "steps": steps,
-        "note": note,
-    }
+    """Re-call pharmacy_fills inside the fill watch; write changes into the Alert summary."""
+    tracer = get_tracer()
+    with tracer.start_as_current_span("watch.fill_check") as root:
+        root.set_attribute("patient.id", patient_id)
+        if alert_id:
+            root.set_attribute("alert.id", alert_id)
+        root.set_attribute("input.summary", "re-check pharmacy_fills")
+        watch_label = "fetch_external(pharmacy_fills)@watch"
+        # Keep a single watch marker in the trace — every poll used to append and flood the UI.
+        steps = [s for s in (prior_steps or []) if not str(s).startswith(watch_label)]
+        steps.append(watch_label)
+        progress(alert_id, steps, "watch")
+        with tracer.start_as_current_span("tool.fetch_external") as tsp:
+            tsp.set_attribute("tool.name", "fetch_external")
+            tsp.set_attribute("tool.args", "source=pharmacy_fills")
+            tsp.set_attribute("input.summary", "source=pharmacy_fills @watch")
+            try:
+                fills = fetch_external(patient_id, "pharmacy_fills")
+                status = _tool_result_status(fills)
+                tsp.set_attribute("tool.result_status", status)
+                tsp.set_attribute("output.summary", status)
+                mark_ok(tsp)
+            except Exception as e:
+                mark_error(tsp, e)
+                mark_error(root, e)
+                raise
+        fp = fill_fingerprint(fills)
+        changed = fp != (prior_fingerprint or "")
+        note = summarize_fills(fills)
+        summary = prior_summary or ""
+        if changed:
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            block = f"\n\nFill watch update ({stamp}):\n{note}"
+            if "Fill watch update" in summary:
+                # Replace the latest watch block for a clean demo surface.
+                head = summary.split("\n\nFill watch update", 1)[0]
+                summary = head + block
+            else:
+                summary = summary + block
+        root.set_attribute("output.summary", ("changed · " if changed else "quiet · ") + note)
+        mark_ok(root)
+        return {
+            "changed": changed,
+            "fills": fills,
+            "fill_fingerprint": fp,
+            "summary": summary,
+            "steps": steps,
+            "note": note,
+        }

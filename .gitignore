@@ -5,5 +5,3 @@ __pycache__/
 *.rl.auth-token
 .env
 evals/last_run.jsonl
-DEMO_SCRIPT.md
-demo-script.md

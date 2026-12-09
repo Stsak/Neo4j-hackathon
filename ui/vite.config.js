@@ -15,6 +15,11 @@ export default defineConfig(({ mode }) => {
           rewrite: (path) => path.replace(/^\/relate/, ''),
           headers: { Authorization: 'Basic ' + Buffer.from(auth).toString('base64') },
         },
+        // In-process OTel FastAPI on the worker (workflow.py run) — no external collector.
+        '/otel': {
+          target: 'http://127.0.0.1:4318',
+          rewrite: (path) => path.replace(/^\/otel/, ''),
+        },
       },
     },
   }

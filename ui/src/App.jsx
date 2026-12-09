@@ -4,11 +4,24 @@ import './style.css'
 
 const MANAGER = 'cm1'
 const RISKS = ['HIGH', 'MEDIUM', 'LOW']
+const RUNNABLE_RISKS = ['HIGH', 'MEDIUM']
 const QUEUE_FILTERS = [
   { id: 'action', label: 'Needs action' },
   { id: 'all', label: 'All patients' },
   { id: 'stable', label: 'Stable' },
 ]
+
+function isRunnableRisk(risk) {
+  return RUNNABLE_RISKS.includes(risk)
+}
+
+/** Prefer the selected HIGH/MEDIUM case; otherwise first HIGH, then first MEDIUM. Never LOW. */
+function pickRunnablePatient(rows, preferred = null) {
+  if (preferred && isRunnableRisk(preferred.risk) && rows.some((r) => r.id === preferred.id)) {
+    return preferred
+  }
+  return rows.find((r) => r.risk === 'HIGH') || rows.find((r) => r.risk === 'MEDIUM') || null
+}
 
 // A. The panel: risk comes from a discharge in the last 30 days and whether a follow-up is scheduled.
 const PANEL = `
@@ -83,6 +96,48 @@ const PATH = `
   MATCH path = shortestPath((:Patient {id: $a})-[:CARED_BY*..6]-(:Patient {id: $b}))
   RETURN [n IN nodes(path) | n.name] AS names`
 
+// D. Work-queue patient drill-down: header facts + counts + problems from the graph.
+// No Visit nodes in the seed — discharges + MEASURED dates stand in for visit history.
+const PATIENT_DETAIL = `
+  MATCH (p:Patient {id: $id})
+  OPTIONAL MATCH (p)-[c:CARED_BY]->(pr:Provider)
+  WITH p, collect({id: pr.id, name: pr.name, specialty: pr.specialty, role: c.role}) AS team
+  OPTIONAL MATCH (p)-[:HAD_DISCHARGE]->(d:DischargeEvent)
+  WITH p, team, collect(d {.id, .hospital, .discharged_at, .followup_date}) AS discharges
+  OPTIONAL MATCH (p)-[:HAS_FILL]->(f:Fill)
+  WITH p, team, discharges, collect(f {.drug, .status, .filled_at, .days_ago, .days_supply}) AS fills
+  OPTIONAL MATCH (a:Alert)-[:FOR]->(p)
+  WITH p, team, discharges, fills, collect(a {.id, .status, .created_at, .care_gaps}) AS alerts
+  OPTIONAL MATCH (p)-[:HAS_CARE_GAP]->(g:Condition)
+  WITH p, team, discharges, fills, alerts, collect(g {.code, .name}) AS care_gaps
+  OPTIONAL MATCH (p)-[:HAS_CONDITION]->(cond:Condition)
+  WHERE NOT coalesce(cond.sensitive, false)
+  OPTIONAL MATCH (p)-[:CARED_BY]->(on:Provider)-[:TREATS]->(cond)
+  WITH p, team, discharges, fills, alerts, care_gaps, cond, collect(on.name) AS treating
+  WITH p, team, discharges, fills, alerts, care_gaps,
+       collect(CASE WHEN cond IS NULL THEN null ELSE {
+         code: cond.code, name: cond.name, followup_days: cond.followup_days,
+         care_gap: size(treating) = 0,
+         treating: treating
+       } END) AS raw_problems
+  WITH p, team, discharges, fills, alerts, care_gaps,
+       [x IN raw_problems WHERE x IS NOT NULL] AS problems
+  OPTIONAL MATCH (p)-[m:MEASURED]->(meas:Measure)
+  WITH p, team, discharges, fills, alerts, care_gaps, problems, m, meas
+  ORDER BY m.date DESC
+  WITH p, team, discharges, fills, alerts, care_gaps, problems,
+       collect(CASE WHEN m IS NULL THEN null ELSE {
+         measure: meas.name, value: m.value, date: m.date, unit: meas.unit
+       } END) AS raw_measures
+  RETURN p.id AS id, p.name AS name, p.dob AS dob,
+         team, discharges, fills, alerts, care_gaps, problems,
+         [x IN raw_measures WHERE x IS NOT NULL][0..6] AS recent_measures,
+         size(discharges) AS discharge_count,
+         size(fills) AS fill_count,
+         size(alerts) AS alert_count,
+         size(care_gaps) AS care_gap_count,
+         size(problems) AS problem_count`
+
 async function cypher(statement, parameters = {}) {
   const res = await fetch('/relate/db/neo4j/query/v2', {
     method: 'POST',
@@ -101,16 +156,237 @@ const simulateNotification = (patientId) =>
     reason: 'Simulated discharge notification', now: new Date().toISOString(),
   })
 
+/** Collapse repeated fill-watch polls so the trace stays readable. */
+function displaySteps(steps = []) {
+  const out = []
+  let watchCount = 0
+  for (const step of steps) {
+    if (String(step).includes('@watch')) {
+      watchCount += 1
+      continue
+    }
+    out.push(step)
+  }
+  if (watchCount > 0) {
+    out.push(watchCount === 1
+      ? 'fetch_external(pharmacy_fills)@watch'
+      : `fetch_external(pharmacy_fills)@watch ×${watchCount}`)
+  }
+  return out
+}
+
+function flattenTraceNodes(nodes, depth = 0, out = []) {
+  for (const node of nodes || []) {
+    out.push({ ...node, depth })
+    if (node.children?.length) flattenTraceNodes(node.children, depth + 1, out)
+  }
+  return out
+}
+
+function formatDuration(ms) {
+  if (ms == null || Number.isNaN(ms)) return '—'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  return `${(ms / 1000).toFixed(2)}s`
+}
+
+function tracePriority(trace) {
+  const name = String(trace.root_name || '')
+  if (name.includes('agent.turn') || name.includes('workflow.alert')) return 0
+  if (name.includes('watch.fill') || name.includes('workflow.fill_watch')) return 2
+  return 1
+}
+
+/** Prefer agent turns; collapse quiet fill-watch noise so the timeline stays scannable. */
+function rankTraces(traces) {
+  const agent = []
+  const other = []
+  let quietWatches = 0
+  let latestWatch = null
+  for (const trace of traces) {
+    const name = String(trace.root_name || '')
+    const flat = flattenTraceNodes(trace.roots)
+    const isWatch = name.includes('fill_watch') || name.includes('fills_check')
+    const quiet = isWatch && flat.some((s) => /no fill change|quiet/i.test(String(s.output || '')))
+    if (quiet) {
+      quietWatches += 1
+      if (!latestWatch || (trace.started_at || '') > (latestWatch.started_at || '')) latestWatch = trace
+      continue
+    }
+    if (tracePriority(trace) === 0) agent.push(trace)
+    else other.push(trace)
+  }
+  const ranked = [...agent, ...other].sort((a, b) => {
+    const p = tracePriority(a) - tracePriority(b)
+    if (p !== 0) return p
+    return String(b.started_at || '').localeCompare(String(a.started_at || ''))
+  })
+  return { ranked, quietWatches, latestWatch }
+}
+
+function displaySpanNodes(flat, compact) {
+  if (!compact) return flat
+  // Compact: hide routine neo4j.query leaves unless they errored.
+  return flat.filter((span) => {
+    if (span.name !== 'neo4j.query') return true
+    return String(span.status || '').toUpperCase() === 'ERROR'
+  })
+}
+
+/** Live OTel timeline from the in-process worker API (polled like Relate). */
+function TraceTimeline({ patientId = null, compact = false, defaultOpen = !compact }) {
+  const [traces, setTraces] = useState([])
+  const [error, setError] = useState(null)
+  const [updatedAt, setUpdatedAt] = useState(null)
+  const [open, setOpen] = useState(defaultOpen)
+
+  const load = () => {
+    fetch('/otel/api/traces?limit=250')
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`otel ${res.status}`)
+        return res.json()
+      })
+      .then((data) => {
+        let next = data.traces || []
+        if (patientId) {
+          next = next.filter((t) =>
+            flattenTraceNodes(t.roots).some((n) => n.attributes?.['patient.id'] === patientId),
+          )
+        }
+        setTraces(next)
+        setUpdatedAt(data.generated_at || new Date().toISOString())
+        setError(null)
+      })
+      .catch((e) => setError(e.message))
+  }
+
+  useEffect(() => {
+    load()
+    const timer = setInterval(load, 2000)
+    return () => clearInterval(timer)
+  }, [patientId])
+
+  const { ranked, quietWatches, latestWatch } = useMemo(() => rankTraces(traces), [traces])
+  const rows = useMemo(() => {
+    const limit = compact ? 2 : 5
+    return ranked.slice(0, limit).map((trace) => ({
+      trace,
+      flat: displaySpanNodes(flattenTraceNodes(trace.roots), compact),
+    }))
+  }, [ranked, compact])
+
+  return (
+    <section className={`otel-panel${compact ? ' compact' : ''}${open ? ' open' : ' closed'}`}>
+      <div className="otel-head">
+        <button type="button" className="otel-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+          <span>
+            <p className="eyebrow">Observability</p>
+            <h2>{compact ? 'Live spans' : 'Trace timeline'}</h2>
+          </span>
+          <span className="otel-toggle-meta">
+            {!error && (
+              <span className="muted">
+                {ranked.length} trace{ranked.length === 1 ? '' : 's'}
+                {quietWatches > 0 ? ` · ${quietWatches} quiet watch${quietWatches === 1 ? '' : 'es'}` : ''}
+              </span>
+            )}
+            <span className="otel-chevron" aria-hidden="true">{open ? '▾' : '▸'}</span>
+          </span>
+        </button>
+        <div className="otel-head-meta">
+          {updatedAt && open && (
+            <span className="muted">{new Date(updatedAt).toLocaleTimeString()}</span>
+          )}
+          {open && <button type="button" className="ghost" onClick={load}>Refresh</button>}
+        </div>
+      </div>
+      {open && (
+        <div className="otel-body">
+          {error && (
+            <p className="hint">
+              Trace API offline ({error}). Keep <code>workflow.py run</code> open in Terminal.
+            </p>
+          )}
+          {!error && rows.length === 0 && quietWatches === 0 && (
+            <p className="conditions">No spans yet — run the agent to populate the timeline.</p>
+          )}
+          {!error && rows.length === 0 && quietWatches > 0 && (
+            <p className="conditions">
+              Fill watch quiet ({quietWatches} poll{quietWatches === 1 ? '' : 's'})
+              {latestWatch?.started_at
+                ? ` · last ${new Date(latestWatch.started_at).toLocaleTimeString()}`
+                : ''}
+              . Agent turns will appear here when you run triage.
+            </p>
+          )}
+          <div className="otel-traces">
+            {rows.map(({ trace, flat }) => {
+              const turnCount = flat.filter((s) => s.name === 'agent.turn').length
+              return (
+              <div key={trace.trace_id} className={`otel-trace prio-${tracePriority(trace)}`}>
+                <div className="otel-trace-meta">
+                  <strong>{trace.root_name}</strong>
+                  <span className="muted">
+                    {trace.span_count} span{trace.span_count === 1 ? '' : 's'}
+                    {turnCount > 0 ? ` · ${turnCount} turn${turnCount === 1 ? '' : 's'}` : ''}
+                    {trace.started_at ? ` · ${new Date(trace.started_at).toLocaleTimeString()}` : ''}
+                  </span>
+                </div>
+                <ul className="otel-span-list">
+                  {flat.map((span) => {
+                    const turnIdx = span.attributes?.['agent.turn_index']
+                    const isTurn = span.name === 'agent.turn'
+                    return (
+                    <li
+                      key={`${trace.trace_id}-${span.span_id}`}
+                      style={{ paddingLeft: 8 + span.depth * 14 }}
+                      className={`otel-span status-${String(span.status || 'UNSET').toLowerCase()}${isTurn ? ' is-turn' : ''}`}
+                    >
+                      <div className="otel-span-row">
+                        <code className="otel-span-name">
+                          {span.name}
+                          {isTurn && turnIdx != null ? ` #${turnIdx}` : ''}
+                        </code>
+                        <span className="otel-span-dur">{formatDuration(span.duration_ms)}</span>
+                      </div>
+                      {(span.input || span.output) && (
+                        <p className="otel-span-io">
+                          {span.input ? <span>{span.input}</span> : null}
+                          {span.input && span.output ? <span className="otel-sep"> → </span> : null}
+                          {span.output ? <span>{span.output}</span> : null}
+                        </p>
+                      )}
+                    </li>
+                    )
+                  })}
+                </ul>
+              </div>
+              )
+            })}
+            {quietWatches > 0 && (
+              <p className="otel-quiet-note">
+                Collapsed {quietWatches} quiet fill-watch poll{quietWatches === 1 ? '' : 's'}
+                {latestWatch?.started_at
+                  ? ` · last ${new Date(latestWatch.started_at).toLocaleTimeString()}`
+                  : ''}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
 function reasonFor(row) {
-  if (row.risk === 'HIGH') return 'Discharge with no follow-up scheduled'
-  if (row.risk === 'MEDIUM') return 'Post-discharge follow-up on calendar'
-  return 'No recent discharge in window'
+  if (row.risk === 'HIGH') return 'No follow-up scheduled'
+  if (row.risk === 'MEDIUM') return 'Follow-up booked'
+  return 'No recent discharge'
 }
 
 function nextActionFor(row) {
-  if (row.risk === 'HIGH') return 'Schedule follow-up · check care-team coverage'
-  if (row.risk === 'MEDIUM') return 'Confirm follow-up kept · review meds'
-  return 'Routine outreach only'
+  if (row.risk === 'HIGH') return 'Schedule follow-up · check coverage'
+  if (row.risk === 'MEDIUM') return 'Confirm visit · review meds'
+  return 'Routine outreach'
 }
 
 function ViewSwitch({ view, onChange }) {
@@ -132,7 +408,7 @@ function ViewSwitch({ view, onChange }) {
         className={view === 'demo' ? 'active' : ''}
         onClick={() => onChange('demo')}
       >
-        Graph demo
+        Graph
       </button>
       <button
         type="button"
@@ -192,7 +468,7 @@ function DashboardView({ onOpenSession, onError }) {
   }, [])
 
   const selected = sessions.find((s) => s.id === selectedId) || null
-  const steps = selected?.steps || []
+  const steps = displaySteps(selected?.steps || [])
   const toolCounts = steps.reduce((acc, step) => {
     const name = toolName(step) || 'unknown'
     acc[name] = (acc[name] || 0) + 1
@@ -211,14 +487,11 @@ function DashboardView({ onOpenSession, onError }) {
     <main className="page dash-page">
       <header className="topbar">
         <div>
-          <p className="eyebrow">Agent observability</p>
-          <h1>Session dashboard</h1>
-          <p className="subtitle">
-            Each discharge alert is a session: status, tool-call trace, gaps written, and summary.
-          </p>
+          <p className="eyebrow">Cascade</p>
+          <h1>Dashboard</h1>
         </div>
         <div className="topbar-actions">
-          <button type="button" onClick={load} disabled={loading}>Refresh</button>
+          <button type="button" className="ghost" onClick={load} disabled={loading}>Refresh</button>
         </div>
       </header>
 
@@ -229,9 +502,9 @@ function DashboardView({ onOpenSession, onError }) {
           <span className="ops-summary-value">{counts.total}</span>
           <span className="ops-summary-label">Sessions</span>
         </div>
-        <div className="ops-summary-card">
+        <div className="ops-summary-card accent-watch">
           <span className="ops-summary-value">{counts.watching}</span>
-          <span className="ops-summary-label">Fill watching</span>
+          <span className="ops-summary-label">Watching</span>
         </div>
         <div className="ops-summary-card">
           <span className="ops-summary-value">{counts.triaged}</span>
@@ -244,11 +517,11 @@ function DashboardView({ onOpenSession, onError }) {
       </div>
 
       <div className="layout ops-layout">
-        <section className="card">
+        <section className="card panel-scroll">
           <h2>Sessions <span className="count">· {sessions.length}</span></h2>
           {loading && !sessions.length && <p className="conditions">Loading sessions…</p>}
           {!loading && !sessions.length && (
-            <p className="conditions">No agent sessions yet. Run Try me on Grace to create one.</p>
+            <p className="conditions">No agent sessions yet. Run agent on a HIGH or MEDIUM case.</p>
           )}
           <ul className="session-list">
             {sessions.map((s) => (
@@ -265,7 +538,7 @@ function DashboardView({ onOpenSession, onError }) {
                     </span>
                   </span>
                   <span className="muted">
-                    {(s.steps || []).length} tool call{(s.steps || []).length === 1 ? '' : 's'}
+                    {(s.steps || []).length} tool{(s.steps || []).length === 1 ? '' : 's'}
                     {s.created_at ? ` · ${new Date(s.created_at).toLocaleString()}` : ''}
                   </span>
                 </button>
@@ -310,6 +583,8 @@ function DashboardView({ onOpenSession, onError }) {
                 </li>
               ))}
             </ol>
+
+            <TraceTimeline patientId={selected.patient_id} compact defaultOpen />
 
             {(selected.flagged_gaps || []).filter(Boolean).length > 0 && (
               <p className="gaps">
@@ -359,7 +634,7 @@ function DashboardView({ onOpenSession, onError }) {
 function DemoPanel({ rows, loading, selected, onSelect }) {
   return (
     <section className="card">
-      <h2>Panel <span className="count">· {rows.length} patients</span></h2>
+      <h2>Patients <span className="count">· {rows.length}</span></h2>
       <div className="stats">
         {RISKS.map((risk) => (
           <div key={risk} className={`stat ${risk.toLowerCase()}`}>
@@ -438,7 +713,7 @@ function CareTeamGraph({ patient, team, gaps = [] }) {
             return (
               <g key={`gap-${slot.id}`} className="member gap-member">
                 <line className="edge missing" x1={cx} y1={cy} x2={x} y2={y} />
-                <Label x={(cx + x) / 2} y={(cy + y) / 2} text="MISSING TREATS" kind="role" />
+                <Label x={(cx + x) / 2} y={(cy + y) / 2} text="MISSING" kind="role" />
                 <circle className="node gap" cx={x} cy={y} r="8" />
                 <Label x={x} y={y + 28} text={slot.name} kind="provider" />
               </g>
@@ -457,20 +732,18 @@ function CareTeamGraph({ patient, team, gaps = [] }) {
         <Label x={cx} y={cy + 34} text={patient.name} kind="patient" />
       </svg>
       {gaps.length > 0 && (
-        <p className="graph-caption">
-          Dashed edges are care gaps: a condition on the patient with no <code>TREATS</code> link from the care team.
-        </p>
+        <p className="graph-caption">Dashed = no care-team <code>TREATS</code> edge</p>
       )}
     </div>
   )
 }
 
 const AGENT_PHASES = [
-  { id: 'map', label: 'Read map' },
-  { id: 'traverse', label: 'Traverse graph' },
-  { id: 'signals', label: 'Pull signals' },
-  { id: 'write', label: 'Write gaps' },
-  { id: 'outreach', label: 'Draft outreach' },
+  { id: 'map', label: 'Map' },
+  { id: 'traverse', label: 'Traverse' },
+  { id: 'signals', label: 'Signals' },
+  { id: 'write', label: 'Write' },
+  { id: 'outreach', label: 'Outreach' },
 ]
 
 function phaseIndex(alert) {
@@ -511,7 +784,7 @@ function AlertBox({ patient, onError, onTriaged, writtenGaps = [], fills = [] })
     }
   }, [alert?.status, (alert?.steps || []).length, alert?.phase, alert?.summary])
 
-  const liveSteps = alert?.steps || []
+  const liveSteps = displaySteps(alert?.steps || [])
   const metformin = fills.find((f) => /metformin/i.test(f.drug || ''))
   const metforminFilled = metformin?.status === 'filled'
 
@@ -554,10 +827,14 @@ function AlertBox({ patient, onError, onTriaged, writtenGaps = [], fills = [] })
         <button
           className="primary"
           onClick={() => simulateNotification(patient.id).then(load).catch(onError)}
-          disabled={working}
+          disabled={working || !isRunnableRisk(patient.risk)}
+          title={!isRunnableRisk(patient.risk) ? 'Agent runs on HIGH or MEDIUM cases only' : undefined}
         >
-          {working ? 'Agent working…' : 'Simulate discharge notification'}
+          {working ? 'Agent working…' : 'Run agent'}
         </button>
+        {!isRunnableRisk(patient.risk) && (
+          <p className="hint">LOW cases are view-only — pick a HIGH or MEDIUM patient to run.</p>
+        )}
       </div>
       <ol className="agent-phases" aria-label="Agent workflow">
         {AGENT_PHASES.map((phase, i) => (
@@ -573,28 +850,24 @@ function AlertBox({ patient, onError, onTriaged, writtenGaps = [], fills = [] })
         ))}
       </ol>
       {alert?.status === 'OPEN' && (
-        <p className="status wait">
-          Notification received — waiting for the worker. In another terminal run: <code>python3 workflow.py run</code>
-        </p>
+        <p className="status wait">Waiting for worker…</p>
       )}
       {alert?.status === 'RUNNING' && (
         <p className="status wait">
-          Live agentic loop on Relate
-          {alert.phase ? <> · phase <code>{alert.phase}</code></> : null}
-          : traverse condition paths, pull only needed signals, write missing TREATS gaps as <code>HAS_CARE_GAP</code>…
+          Agent working{alert.phase ? <> · {alert.phase}</> : '…'}
         </p>
       )}
       {watching && (
         <div className="watch-banner">
-          <strong>12-hour fill watch</strong>
+          <strong>Fill watch</strong>
           <p>
-            Agent keeps re-calling <code>fetch_external(pharmacy_fills)</code> until{' '}
-            {alert.watch_until ? new Date(alert.watch_until).toLocaleString() : 'the window closes'}.
+            12-hour window (30 min for demo)
+            {alert.watch_until ? <> · until {new Date(alert.watch_until).toLocaleString()}</> : null}
             {alert.watch_note ? <> · {alert.watch_note}</> : null}
           </p>
           <div className="watch-actions">
             <button type="button" className="primary" disabled={fillBusy || metforminFilled} onClick={markMetforminFilled}>
-              {metforminFilled ? 'Metformin marked filled' : 'Demo: mark metformin filled'}
+              {metforminFilled ? 'Metformin filled' : 'Mark metformin filled'}
             </button>
             <button type="button" disabled={fillBusy} onClick={forceCheck}>
               Check fills now
@@ -604,36 +877,25 @@ function AlertBox({ patient, onError, onTriaged, writtenGaps = [], fills = [] })
       )}
       {(working || watching) && liveSteps.length > 0 && (
         <>
-          <h3>{watching ? 'Tool calls (including watch re-checks)' : 'Live tool calls'}</h3>
+          <h3>Tool calls</h3>
           <ol className="steps">{liveSteps.map((step, i) => <li key={i}><code>{step}</code></li>)}</ol>
         </>
       )}
       {alert?.status === 'FAILED' && <p className="status fail">Agent failed: {alert.error}</p>}
       {settled && (
         <>
-          <div className="coord-packet">
-            <strong>{watching ? 'Coordinating · fill watch open' : 'Ready to coordinate'}</strong>
-            <ul>
-              <li>Chart chase replaced by graph traversal + selective retrieval</li>
-              {writtenGaps.length > 0
-                ? <li>Care gaps written back: <strong>{writtenGaps.join(', ')}</strong></li>
-                : <li>No missing TREATS edges written this run</li>}
-              <li>
-                {watching
-                  ? 'Pharmacy fills stay on a 12h watch — re-check even after a successful pull'
-                  : 'Outreach draft ready for the care manager to send'}
-              </li>
-            </ul>
-          </div>
-          {!watching && (
+          {writtenGaps.length > 0 && (
+            <p className="gaps"><strong>Gaps written:</strong> {writtenGaps.join(', ')}</p>
+          )}
+          {!watching && liveSteps.length > 0 && (
             <>
-              <h3>What the agent chose to look up</h3>
+              <h3>Tool calls</h3>
               <ol className="steps">{liveSteps.map((step, i) => <li key={i}><code>{step}</code></li>)}</ol>
             </>
           )}
           <h3>Summary</h3>
           <div className="prose">{alert.summary}</div>
-          <h3>Outreach draft</h3>
+          <h3>Outreach</h3>
           <div className="prose outreach">{alert.outreach}</div>
         </>
       )}
@@ -684,25 +946,23 @@ function DemoDetail({ patient, rows, onError }) {
       </p>
       {mapGaps.length > 0 && (
         <p className="gaps">
-          <strong>Care gap on the map:</strong>{' '}
-          {mapGaps.map((g) => g.name).join(', ')}
-          {' '}— no treating specialist on the care team
-          {writtenNames.length > 0 && <> · agent wrote <strong>{writtenNames.join(', ')}</strong> back to the graph</>}
+          <strong>Care gap:</strong> {mapGaps.map((g) => g.name).join(', ')}
+          {writtenNames.length > 0 && <> · written back</>}
         </p>
       )}
       {mapGaps.length === 0 && writtenNames.length > 0 && (
         <p className="gaps"><strong>Agent writeback:</strong> {writtenNames.join(', ')}</p>
       )}
-      <h3>Care team map</h3>
+      <h3>Care team</h3>
       {context ? (
         <CareTeamGraph patient={patient} team={team} gaps={mapGaps} />
       ) : (
         <div className="graph graph-loading" aria-hidden="true" />
       )}
-      <h3>Pharmacy fills on the graph</h3>
+      <h3>Pharmacy fills</h3>
       {!context && <p className="conditions">Loading…</p>}
       {context && fills.length === 0 && (
-        <p className="conditions">No Fill nodes yet — the agent seeds them on the first pharmacy_fills tool call.</p>
+        <p className="conditions">No fills yet — seeded on first pharmacy pull.</p>
       )}
       <ul className="fill-log">
         {fills.map((f) => (
@@ -734,39 +994,49 @@ function DemoDetail({ patient, rows, onError }) {
             </li>
           ))}
       </ul>
-      <div className="path-row">
-        <label htmlFor="path-target">Shared-provider path</label>
-        <select id="path-target" value={target} onChange={(e) => setTarget(e.target.value)}>
-          <option value="">choose a patient…</option>
-          {rows.filter((r) => r.id !== patient.id).map((r) => (
-            <option key={r.id} value={r.id}>{r.name} ({r.risk})</option>
-          ))}
-        </select>
-      </div>
-      {path && (
-        <p className="path-result">
-          {path.length ? path.join(' → ') : 'No connection through shared providers.'}
-        </p>
-      )}
+      <details className="path-details">
+        <summary>Path via shared providers</summary>
+        <div className="path-row">
+          <label htmlFor="path-target">Compare to another patient</label>
+          <select id="path-target" value={target} onChange={(e) => setTarget(e.target.value)}>
+            <option value="">choose a patient…</option>
+            {rows.filter((r) => r.id !== patient.id).map((r) => (
+              <option key={r.id} value={r.id}>{r.name} ({r.risk})</option>
+            ))}
+          </select>
+        </div>
+        {path && (
+          <p className="path-result">
+            {path.length ? path.join(' → ') : 'No connection through shared providers.'}
+          </p>
+        )}
+      </details>
+      <TraceTimeline patientId={patient.id} compact defaultOpen={false} />
     </section>
   )
 }
 
-function DemoView({ rows, loading, selected, setSelected, error, setError, onBack, tryMe }) {
+function DemoView({ rows, loading, selected, setSelected, error, setError, onBack, onRunAgent }) {
+  const canRun = selected ? isRunnableRisk(selected.risk) : rows.some((r) => isRunnableRisk(r.risk))
+  const runLabel = selected && isRunnableRisk(selected.risk)
+    ? `Run agent · ${selected.name.split(' ')[0]}`
+    : 'Run agent'
   return (
     <main className="page demo-page">
       <header className="topbar">
         <div>
-          <p className="eyebrow">Graph demo · Relate by Neo4j</p>
-          <h1>Care panel</h1>
-          <p className="subtitle">
-            Care gaps are missing <code>TREATS</code> edges. The agentic workflow traverses the map, pulls signals, writes <code>HAS_CARE_GAP</code>, then drafts outreach.
-          </p>
+          <p className="eyebrow">Cascade</p>
+          <h1>Graph</h1>
         </div>
         <div className="topbar-actions">
-          <button type="button" onClick={onBack}>← Work queue</button>
-          <button className="primary" onClick={tryMe} disabled={!rows.some((r) => r.risk === 'HIGH')}>
-            Try me · Grace Tanaka
+          <button type="button" onClick={onBack}>← Queue</button>
+          <button
+            className="primary"
+            onClick={() => onRunAgent(selected)}
+            disabled={!canRun}
+            title={selected && !isRunnableRisk(selected.risk) ? 'Agent runs on HIGH or MEDIUM cases only' : undefined}
+          >
+            {runLabel}
           </button>
         </div>
       </header>
@@ -777,9 +1047,8 @@ function DemoView({ rows, loading, selected, setSelected, error, setError, onBac
           ? <DemoDetail key={`${selected.id}-${selected.nonce}`} patient={selected} rows={rows} onError={(e) => setError(e.message)} />
           : (
             <div className="card empty">
-              <strong>Pick a patient</strong>
-              Select a row, or press Try me to open Grace Tanaka’s discharge path.
-              <p className="hint">HIGH risk = recent discharge with no follow-up scheduled.</p>
+              <strong>Select a patient</strong>
+              Pick a HIGH or MEDIUM case, then run the agent.
             </div>
           )}
       </div>
@@ -787,46 +1056,94 @@ function DemoView({ rows, loading, selected, setSelected, error, setError, onBac
   )
 }
 
+function formatMaybeDate(value) {
+  if (!value) return '—'
+  const s = String(value)
+  // Date-only strings are calendar days — parse as local, not UTC midnight.
+  const dayOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s.slice(0, 10))
+  if (dayOnly && (s.length === 10 || s[10] === 'T')) {
+    const d = new Date(Number(dayOnly[1]), Number(dayOnly[2]) - 1, Number(dayOnly[3]))
+    return d.toLocaleDateString()
+  }
+  const d = new Date(s)
+  if (Number.isNaN(d.getTime())) return s
+  return d.toLocaleDateString()
+}
+
+function latestDate(...candidates) {
+  const dates = candidates.filter(Boolean).map(String).sort()
+  return dates.length ? dates[dates.length - 1] : null
+}
+
 function OpsCase({ patient, status, onStatus, onOpenDemo, onError }) {
-  const [context, setContext] = useState(null)
+  const [detail, setDetail] = useState(null)
 
   useEffect(() => {
     let cancelled = false
-    setContext(null)
-    cypher(CONTEXT, { id: patient.id })
-      .then((r) => { if (!cancelled) setContext(r[0]) })
+    setDetail(null)
+    const load = () => cypher(PATIENT_DETAIL, { id: patient.id })
+      .then((r) => { if (!cancelled) setDetail(r[0] || null) })
       .catch((e) => { if (!cancelled) onError(e.message) })
-    // Re-read the graph periodically so writeback / clears don't leave a stale banner.
-    const timer = setInterval(() => {
-      cypher(CONTEXT, { id: patient.id })
-        .then((r) => { if (!cancelled) setContext(r[0]) })
-        .catch(() => {})
-    }, 4000)
+    load()
+    const timer = setInterval(load, 4000)
     return () => { cancelled = true; clearInterval(timer) }
   }, [patient.id])
 
-  const mapGaps = context?.map_gaps || []
-  const writtenNames = (context?.care_gaps || []).map((g) => g.name)
-  const team = context?.team || []
-  const discharges = [...(context?.discharges || [])].sort((a, b) => b.discharged_at.localeCompare(a.discharged_at))
-  const conditions = context?.conditions || []
-  const latest = discharges[0]
+  const team = detail?.team || []
+  const discharges = [...(detail?.discharges || [])].sort((a, b) =>
+    String(b.discharged_at || '').localeCompare(String(a.discharged_at || '')),
+  )
+  const fills = (detail?.fills || []).filter((f) => f && f.drug)
+  const problems = detail?.problems || []
+  const careGaps = detail?.care_gaps || []
+  const measures = detail?.recent_measures || []
+  const mapGaps = problems.filter((p) => p.care_gap)
+  const latestDischarge = discharges[0]
+  const lastMeasureDate = measures[0]?.date || null
+  const lastVisitDate = latestDate(latestDischarge?.discharged_at, lastMeasureDate)
+  const writtenGapNames = new Set(careGaps.map((g) => g.name))
 
   return (
-    <section className="card ops-case">
+    <section className="card ops-case patient-drilldown">
       <div className="detail-head">
         <div>
-          <p className="eyebrow">Case</p>
+          <p className="eyebrow">Patient</p>
           <h2>{patient.name}</h2>
+          <p className="patient-subhead">
+            <code>{patient.id}</code>
+            {detail?.dob ? <> · DOB {detail.dob}</> : null}
+            {patient.hospital ? <> · {patient.hospital}</> : null}
+          </p>
         </div>
         <span className={`badge ${patient.risk.toLowerCase()}`}>{patient.risk}</span>
       </div>
 
-      <div className="ops-meta">
+      <div className="drill-dates">
         <div>
-          <span className="ops-meta-label">Assigned</span>
-          <span>You · Care manager</span>
+          <span className="ops-meta-label">Last visit</span>
+          <p className="ops-meta-value">{formatMaybeDate(lastVisitDate)}</p>
+          <p className="hint">
+            {lastMeasureDate && latestDischarge?.discharged_at
+              ? 'Latest of discharge or measure'
+              : lastMeasureDate
+                ? 'From MEASURED'
+                : latestDischarge
+                  ? 'From discharge'
+                  : 'No visit dates on graph'}
+          </p>
         </div>
+        <div>
+          <span className="ops-meta-label">Discharge</span>
+          <p className="ops-meta-value">{formatMaybeDate(latestDischarge?.discharged_at)}</p>
+          <p className="hint">
+            {latestDischarge
+              ? `${latestDischarge.hospital}${latestDischarge.followup_date ? ` · follow-up ${latestDischarge.followup_date}` : ' · no follow-up'}`
+              : 'No discharge event'}
+          </p>
+        </div>
+      </div>
+
+      <div className="ops-meta ops-meta-row">
         <div>
           <span className="ops-meta-label">Status</span>
           <select
@@ -839,36 +1156,106 @@ function OpsCase({ patient, status, onStatus, onOpenDemo, onError }) {
             <option value="done">Done</option>
           </select>
         </div>
+        <div>
+          <span className="ops-meta-label">Next</span>
+          <p className="ops-meta-value">{nextActionFor(patient)}</p>
+        </div>
       </div>
 
-      <p className="conditions">
-        {context
-          ? `Conditions: ${conditions.map((c) => c.name).join(', ') || 'none recorded'}`
-          : 'Loading chart…'}
-      </p>
-
       <div className="ops-callout">
-        <strong>Why it’s in the queue</strong>
+        <strong>Why in queue</strong>
         <p>{reasonFor(patient)}</p>
-        <p className="hint">Next: {nextActionFor(patient)}</p>
+      </div>
+
+      <div className="drill-stats" aria-label="Patient summary stats">
+        <div className="drill-stat">
+          <span className="drill-stat-value">{detail ? detail.discharge_count : '—'}</span>
+          <span className="drill-stat-label">Discharges</span>
+        </div>
+        <div className="drill-stat">
+          <span className="drill-stat-value">{detail ? detail.fill_count : '—'}</span>
+          <span className="drill-stat-label">Fills</span>
+        </div>
+        <div className="drill-stat">
+          <span className="drill-stat-value">{detail ? detail.alert_count : '—'}</span>
+          <span className="drill-stat-label">Alerts</span>
+        </div>
+        <div className="drill-stat">
+          <span className="drill-stat-value">{detail ? detail.care_gap_count : '—'}</span>
+          <span className="drill-stat-label">Care gaps</span>
+        </div>
       </div>
 
       {mapGaps.length > 0 && (
         <p className="gaps">
-          <strong>Missing TREATS edge:</strong>{' '}
-          {mapGaps.map((g) => g.name).join(', ')} — on the patient, not covered by anyone on the care team
-          {writtenNames.length > 0 && <> · agent wrote <strong>{writtenNames.join(', ')}</strong> back as <code>HAS_CARE_GAP</code></>}
+          <strong>Care gap:</strong> {mapGaps.map((g) => g.name).join(', ')}
+          {careGaps.length > 0 && <> · written back</>}
         </p>
       )}
 
-      <h3>Care team on the graph</h3>
-      {context ? (
+      <h3>Problems</h3>
+      {!detail && <p className="conditions">Loading problems…</p>}
+      {detail && problems.length === 0 && (
+        <p className="conditions">No non-sensitive conditions on the graph.</p>
+      )}
+      <ul className="problem-list">
+        {problems.map((p) => (
+          <li key={p.code} className={p.care_gap ? 'is-gap' : ''}>
+            <div className="problem-top">
+              <strong>{p.name}</strong>
+              <code>{p.code}</code>
+            </div>
+            <p className="muted">
+              {p.care_gap
+                ? 'Missing TREATS edge on care team'
+                : `Treated by ${ (p.treating || []).join(', ') || 'care team' }`}
+              {writtenGapNames.has(p.name) ? ' · HAS_CARE_GAP written' : ''}
+              {p.followup_days != null ? ` · follow-up window ${p.followup_days}d` : ''}
+            </p>
+          </li>
+        ))}
+      </ul>
+
+      {fills.length > 0 && (
+        <>
+          <h3>Pharmacy fills</h3>
+          <ul className="fill-log">
+            {fills.map((f) => (
+              <li key={f.drug}>
+                <strong>{f.drug}</strong>
+                {' · '}
+                <span className={`fill-status ${f.status}`}>{f.status}</span>
+                {f.filled_at ? ` · filled ${f.filled_at}` : f.days_ago != null ? ` · last known ${f.days_ago}d ago` : ''}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      {measures.length > 0 && (
+        <>
+          <h3>Recent measures</h3>
+          <ul className="measure-list">
+            {measures.map((m, i) => (
+              <li key={`${m.measure}-${m.date}-${i}`}>
+                <strong>{m.measure}</strong>
+                <span className="muted">
+                  {' '}{m.value}{m.unit ? ` ${m.unit}` : ''} · {m.date}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      <h3>Care team</h3>
+      {detail ? (
         <CareTeamGraph patient={patient} team={team} gaps={mapGaps} />
       ) : (
         <div className="graph graph-loading" aria-hidden="true" />
       )}
-      {!context && <p className="conditions">Loading…</p>}
-      {context && team.length === 0 && mapGaps.length === 0 && <p className="conditions">No providers on file.</p>}
+      {!detail && <p className="conditions">Loading…</p>}
+      {detail && team.length === 0 && mapGaps.length === 0 && <p className="conditions">No providers on file.</p>}
       <ul className="ops-team">
         {team.map((m) => (
           <li key={m.id}>
@@ -878,29 +1265,23 @@ function OpsCase({ patient, status, onStatus, onOpenDemo, onError }) {
         ))}
       </ul>
 
-      <h3>Latest discharge</h3>
-      {!context && <p className="conditions">Loading…</p>}
-      {context && !latest && <p className="conditions">None in the active window.</p>}
-      {latest && (
-        <p className="ops-discharge">
-          {latest.discharged_at} · {latest.hospital} ·{' '}
-          {latest.followup_date
-            ? `follow-up ${latest.followup_date}`
-            : <span className="flag">no follow-up scheduled</span>}
-        </p>
-      )}
-
       <div className="ops-actions">
+        {isRunnableRisk(patient.risk) && (
+          <button
+            type="button"
+            className="primary"
+            onClick={() => onOpenDemo(patient, { run: true })}
+          >
+            Run agent →
+          </button>
+        )}
         <button
           type="button"
-          className="primary"
+          className={isRunnableRisk(patient.risk) ? 'ghost' : 'primary'}
           onClick={() => onOpenDemo(patient, { run: false })}
         >
-          Inspect on graph map →
+          Open graph →
         </button>
-        <p className="hint">
-          Flip into the demo view to see missing edges and the agent. Use See how it works / Try me to fire a new alert.
-        </p>
       </div>
     </section>
   )
@@ -914,7 +1295,7 @@ function statusLabel(status) {
 
 function OpsView({
   rows, loading, selected, setSelected, error, statuses, setStatus,
-  onOpenDemo, onOpenGraceDemo, onError,
+  onOpenDemo, onRunAgent, onError,
 }) {
   const [filter, setFilter] = useState('action')
 
@@ -927,6 +1308,10 @@ function OpsView({
   const filtered = useMemo(() => rowsForFilter(filter), [rows, filter])
 
   const actionCount = rows.filter((r) => r.risk === 'HIGH').length
+  const selectedRunnable = selected && isRunnableRisk(selected.risk)
+  const runLabel = selectedRunnable
+    ? `Run agent · ${selected.name.split(' ')[0]}`
+    : 'Run agent'
 
   const selectInFilter = (list) => {
     if (!list.length) {
@@ -934,8 +1319,7 @@ function OpsView({
       return
     }
     if (selected && list.some((r) => r.id === selected.id)) return
-    const grace = list.find((r) => r.id === 'pt07')
-    setSelected(grace || list[0])
+    setSelected(list[0])
   }
 
   // Initial / panel reload: land on someone in the active filter.
@@ -952,49 +1336,36 @@ function OpsView({
     <main className="page ops-page">
       <header className="topbar ops-topbar">
         <div>
-          <p className="eyebrow">Cascade · Care coordination</p>
+          <p className="eyebrow">Cascade</p>
           <h1>Work queue</h1>
-          <p className="subtitle">
-            Spend time coordinating care — not digging charts. Risk and coverage come from the Relate graph; the agent retrieves what you need and writes gaps back.
-          </p>
         </div>
         <div className="topbar-actions">
           <button
             type="button"
             className="primary"
-            onClick={onOpenGraceDemo}
-            disabled={!rows.some((r) => r.id === 'pt07' || r.risk === 'HIGH')}
+            onClick={() => onRunAgent(selected)}
+            disabled={!rows.some((r) => isRunnableRisk(r.risk))}
+            title={!selectedRunnable && selected ? 'Select a HIGH or MEDIUM case' : undefined}
           >
-            See how it works · Grace
+            {runLabel}
           </button>
         </div>
       </header>
 
       {error && <p className="error">Relate error: {error}</p>}
 
-      <div className="story-strip">
-        <div>
-          <strong>Without this</strong>
-          <p>Chase notes, claims, and meds by hand after every discharge.</p>
-        </div>
-        <div>
-          <strong>With Relate + agent</strong>
-          <p>Missing <code>TREATS</code> edges surface as care gaps; the agent drafts outreach you can act on.</p>
-        </div>
-      </div>
-
       <div className="ops-summary">
-        <div className="ops-summary-card">
+        <div className="ops-summary-card accent-high">
           <span className="ops-summary-value">{actionCount}</span>
           <span className="ops-summary-label">Need follow-up</span>
         </div>
-        <div className="ops-summary-card">
+        <div className="ops-summary-card accent-medium">
           <span className="ops-summary-value">{rows.filter((r) => r.risk === 'MEDIUM').length}</span>
-          <span className="ops-summary-label">Follow-up booked</span>
+          <span className="ops-summary-label">Booked</span>
         </div>
         <div className="ops-summary-card">
           <span className="ops-summary-value">{rows.length}</span>
-          <span className="ops-summary-label">On your panel</span>
+          <span className="ops-summary-label">Panel</span>
         </div>
       </div>
 
@@ -1088,6 +1459,10 @@ function OpsView({
             </div>
           )}
       </div>
+
+      <div className="otel-ops-slot">
+        <TraceTimeline patientId={selected?.id || null} defaultOpen={false} />
+      </div>
     </main>
   )
 }
@@ -1121,16 +1496,12 @@ function App() {
     }
   }
 
-  const openGraceDemo = async () => {
-    const patient = rows.find((r) => r.id === 'pt07') || rows.find((r) => r.risk === 'HIGH')
-    if (!patient) return
-    await openDemo(patient, { run: true })
-  }
-
-  const tryMe = async () => {
-    const high = rows.filter((r) => r.risk === 'HIGH')
-    const patient = high.find((r) => r.id === 'pt07') || high[0]
-    if (!patient) return
+  const runAgentFor = async (preferred = null) => {
+    const patient = pickRunnablePatient(rows, preferred)
+    if (!patient) {
+      setError('Pick a HIGH or MEDIUM case to run the agent.')
+      return
+    }
     await openDemo(patient, { run: true })
   }
 
@@ -1138,11 +1509,6 @@ function App() {
     <div className="shell">
       <div className="shell-bar">
         <ViewSwitch view={view} onChange={setView} />
-        <span className="shell-note">
-          {view === 'ops' && 'Coordinator workspace'}
-          {view === 'demo' && 'Thesis view · missing edges + agent'}
-          {view === 'dashboard' && 'Agent sessions · tool-call traces'}
-        </span>
       </div>
       {view === 'ops' && (
         <OpsView
@@ -1154,7 +1520,7 @@ function App() {
           statuses={statuses}
           setStatus={setStatus}
           onOpenDemo={openDemo}
-          onOpenGraceDemo={openGraceDemo}
+          onRunAgent={runAgentFor}
           onError={setError}
         />
       )}
@@ -1167,7 +1533,7 @@ function App() {
           error={error}
           setError={setError}
           onBack={() => setView('ops')}
-          tryMe={tryMe}
+          onRunAgent={runAgentFor}
         />
       )}
       {view === 'dashboard' && (
