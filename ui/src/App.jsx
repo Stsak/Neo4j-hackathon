@@ -1117,6 +1117,11 @@ function OpsCase({ patient, status, onStatus, onOpenDemo, onError }) {
         </div>
         <span className={`badge ${patient.risk.toLowerCase()}`}>{patient.risk}</span>
       </div>
+      <div className="ops-contact-actions" aria-label="Next-step actions">
+        <button type="button">Call</button>
+        <button type="button">Email</button>
+        <button type="button">Schedule Appointment</button>
+      </div>
 
       <div className="drill-dates">
         <div>
@@ -1249,11 +1254,6 @@ function OpsCase({ patient, status, onStatus, onOpenDemo, onError }) {
       )}
 
       <h3>Care team</h3>
-      {detail ? (
-        <CareTeamGraph patient={patient} team={team} gaps={mapGaps} />
-      ) : (
-        <div className="graph graph-loading" aria-hidden="true" />
-      )}
       {!detail && <p className="conditions">Loading…</p>}
       {detail && team.length === 0 && mapGaps.length === 0 && <p className="conditions">No providers on file.</p>}
       <ul className="ops-team">
@@ -1370,7 +1370,7 @@ function OpsView({
       </div>
 
       <div className="layout ops-layout">
-        <section className="card">
+        <section className="card ops-queue">
           <div className="ops-queue-head">
             <h2>Queue <span className="count">· {filtered.length}</span></h2>
             <div className="ops-filters" role="tablist" aria-label="Queue filter">
@@ -1423,8 +1423,10 @@ function OpsView({
                   >
                     <td>
                       <div className="ops-patient-cell">
-                        <strong>{r.name}</strong>
-                        <span className="muted">{r.hospital || 'No recent facility'}</span>
+                        <strong title={r.name}>{r.name}</strong>
+                        <span className="muted" title={r.hospital || 'No recent facility'}>
+                          {r.hospital || 'No recent facility'}
+                        </span>
                       </div>
                     </td>
                     <td><span className={`badge ${r.risk.toLowerCase()}`}>{r.risk}</span></td>

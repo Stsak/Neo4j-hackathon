@@ -72,8 +72,26 @@ body {
   gap: 16px;
   align-items: start;
 }
+/* Work queue: prioritize the patient detail pane over the queue list. */
+.ops-layout {
+  grid-template-columns: minmax(240px, 0.58fr) minmax(0, 1.65fr);
+  gap: 18px;
+}
+.ops-layout > .ops-queue {
+  min-width: 0;
+}
+.ops-layout > .ops-case,
+.ops-layout > .card.empty {
+  min-width: 0;
+}
+@media (max-width: 1100px) {
+  .ops-layout {
+    grid-template-columns: minmax(220px, 0.72fr) minmax(0, 1.4fr);
+  }
+}
 @media (max-width: 900px) {
   .layout { grid-template-columns: 1fr; }
+  .ops-layout { grid-template-columns: 1fr; }
   .page { padding: 16px 14px 48px; }
   .topbar { align-items: stretch; flex-direction: column; }
   .primary { width: 100%; }
@@ -615,9 +633,73 @@ tbody tr.skeleton:hover { background: none; }
   background: var(--accent);
   border-color: transparent;
 }
-.ops-table td { vertical-align: top; }
-.ops-patient-cell { display: flex; flex-direction: column; gap: 2px; }
-.ops-patient-cell strong { font-weight: 650; }
+.ops-queue {
+  overflow-x: hidden;
+  max-width: 100%;
+}
+.ops-queue .panel-scroll {
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-width: 100%;
+}
+.ops-table {
+  width: 100%;
+  table-layout: fixed;
+}
+.ops-table th,
+.ops-table td {
+  overflow: hidden;
+  vertical-align: top;
+  line-height: 1.45;
+}
+.ops-table th {
+  letter-spacing: 0.04em;
+  line-height: 1.35;
+}
+/* Patient · Priority · Status — Why stays in markup but is clipped from the narrow queue. */
+.ops-layout .ops-table th:nth-child(1),
+.ops-layout .ops-table td:nth-child(1) { width: auto; }
+.ops-layout .ops-table th:nth-child(2),
+.ops-layout .ops-table td:nth-child(2) { width: 4.6rem; }
+.ops-layout .ops-table th:nth-child(3),
+.ops-layout .ops-table td:nth-child(3) { display: none; }
+.ops-layout .ops-table th:nth-child(4),
+.ops-layout .ops-table td:nth-child(4) { width: 4.8rem; }
+.ops-patient-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+.ops-patient-cell strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+}
+.ops-patient-cell .muted {
+  display: block;
+  line-height: 1.45;
+  letter-spacing: 0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ops-table .badge,
+.ops-table .status-chip {
+  max-width: 100%;
+  line-height: 1.35;
+  letter-spacing: 0.03em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+}
 .status-chip {
   display: inline-block;
   padding: 3px 8px;
@@ -717,6 +799,17 @@ tbody tr.skeleton:hover { background: none; }
 }
 
 .ops-case .detail-head { margin-bottom: 12px; }
+.ops-contact-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: -4px 0 14px;
+}
+.ops-contact-actions button {
+  padding: 6px 12px;
+  font-size: 12.5px;
+}
 .patient-subhead {
   margin: 4px 0 0;
   color: var(--muted);

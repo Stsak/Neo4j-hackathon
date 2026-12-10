@@ -5,6 +5,10 @@
 **Optional contrast:** Clara Lindqvist (`pt03`) — heart failure, covered specialist, patient drill-down.  
 **URL:** http://127.0.0.1:5173/
 
+### Core idea
+
+The agent does the work the care coordinator would otherwise do by hand: pull data from different places (graph map, claims, pharmacy, public health), decide what matters, and organize it into one coordination packet. Once that packet is ready, the coordinator goes straight into the action they should already be taking — **Call**, **Email**, or **Schedule Appointment** — instead of chart-chasing. Those same buttons are also the natural next agentic steps: the loop that gathered the packet can hand off into outreach and booking. That handoff — agent retrieves and organizes, human (or agent) acts — is the demo.
+
 ---
 
 ## Pre-flight (before you record / submit walkthrough)
@@ -34,19 +38,19 @@ Checks:
 
 ## Recommended take (~2:00) — Work queue → Grace → agent → spans
 
-**Story:** Coordinators live in a queue. Relate makes care gaps *missing edges*. The agent turns a discharge ping into a coordination packet.
+**Story:** Coordinators live in a queue. Relate makes care gaps *missing edges*. The agent does the manual gather-and-organize work so the coordinator can go straight to Call / Email / Schedule Appointment — actions that can also become agentic steps.
 
 | Time | Do | Say |
 |------|----|-----|
 | 0:00 | **Work queue** tab | “Cascade — a care coordinator work queue on Relate by Neo4j. Goal isn’t more charts. It’s spend time coordinating care, not chasing documents after every discharge.” |
 | 0:15 | Summary chips (Need follow-up / Booked / Panel) | “Risk comes live from the graph: HIGH = recent discharge, no follow-up. MEDIUM = booked. LOW = quiet.” |
-| 0:25 | Click **Grace Tanaka** | “Grace is HIGH — Riverside discharge, no follow-up. Case pane is a patient drill-down: last visit, discharge, fills, alerts, care gaps — all from Neo4j.” |
+| 0:25 | Click **Grace Tanaka** | “Grace is HIGH — Riverside discharge, no follow-up. Case pane is a patient drill-down: last visit, discharge, fills, alerts, care gaps — all from Neo4j. Call, Email, Schedule Appointment are the next actions once the packet is ready — and they can be agentic steps too.” |
 | 0:40 | Problems + care-team map (dashed diabetes gap) | “Type 2 diabetes has **no TREATS edge** on the care team. CKD is covered. That’s the Relate thesis: a care gap is a missing relationship, not a buried note.” |
-| 0:55 | **Run agent →** (or top-bar **Run agent · Grace**) | “Simulate the discharge notification. Agentic loop on the graph: read map → traverse → pull signals → write gaps → draft outreach.” |
+| 0:55 | **Run agent →** (or top-bar **Run agent · Grace**) | “Simulate the discharge notification. This is the activity the coordinator used to do by hand — collect from the graph, claims, pharmacy, public health, and organize it. Agentic loop: read map → traverse → pull signals → write gaps → draft outreach.” |
 | 1:10 | Graph demo: phases + live tool steps | “Tools stream while RUNNING. When traverse finds the missing TREATS, it writes `HAS_CARE_GAP` — durable on the graph, not just prose. Depression stays filtered as sensitive.” |
-| 1:25 | Status **WATCHING** + summary / outreach | “Coordinator packet: gap written back, outreach ready. Retrieval is done; coordination starts.” |
+| 1:25 | Status **WATCHING** + summary / outreach; point at **Call / Email / Schedule Appointment** | “Coordinator packet: gap written back, outreach ready. Retrieval is done — she can call to check in, email, or schedule, instead of hunting charts. Those buttons are the human next step today and the natural agentic handoff next.” |
 | 1:35 | Open **Trace timeline** (Observability) | “OpenTelemetry in-process — root `workflow.alert`, then one `agent.turn` per think-act iteration, each with its own `llm.chat` and tools. No collector required.” |
-| 1:50 | End on packet / queue | “Relate for the missing edge. Agent for the workflow. Cascade so care managers coordinate instead of chart-chase.” |
+| 1:50 | End on packet / action buttons / queue | “Relate for the missing edge. Agent for the gather-and-organize work. Cascade so care managers go straight to Call, Email, Schedule — coordinate instead of chart-chase.” |
 
 ---
 
@@ -56,7 +60,7 @@ Only if judges ask “what about a covered patient?” or you want a second clic
 
 1. **Work queue** → **Clara Lindqvist**.
 2. Show header (DOB, St. Mary), discharge **2026-12-05**, stats, problem **Heart failure / I50.9** treated by Dr. Maya Patel, fills (lisinopril overdue / furosemide filled).
-3. One line: “Same UI — no care-gap writeback here because Cardiology already TREATS heart failure. Next action is schedule + meds, not find a specialist.”
+3. One line: “Same UI — no care-gap writeback here because Cardiology already TREATS heart failure. Next action is Call / Email / Schedule Appointment + meds, not find a specialist — the agent already did the gather work.”
 
 Do **not** run the agent on Clara in the main take unless you have time; Grace owns the gap story.
 
@@ -87,6 +91,7 @@ Do **not** run the agent on Clara in the main take unless you have time; Grace o
 - **Worker not running / stuck OPEN:** “Alert is OPEN — `python3 workflow.py run` picks it up.” Wait for RUNNING → WATCHING.
 - **`otel: install…` in Terminal:** export `PYTHONPATH` to the user site-packages (see pre-flight), restart worker.
 - **Why graph?** “Follow-up risk and specialist coverage are relationships. Missing edges are the signal; writeback makes the finding durable.”
+- **Why agent?** “It’s doing the coordinator’s manual gather — graph, claims, pharmacy, recalls — so she opens a packet and hits Call, Email, or Schedule Appointment. Those actions can be agentic steps next.”
 - **Sensitivity:** “Depression is tagged sensitive and never leaves the graph to the model.”
 - **Synthetic data:** “Synthetic panel, real Relate + agent pattern.”
 
@@ -106,4 +111,4 @@ Do **not** run the agent on Clara in the main take unless you have time; Grace o
 3. Run agent → WATCHING → summary + outreach + `HAS_CARE_GAP`.
 4. Trace timeline → multiple `agent.turn #N`.
 5. (Optional) Mark metformin filled → Check fills now.
-6. Close on coordinate-not-chase.
+6. Point at Call / Email / Schedule Appointment → close on coordinate-not-chase.
